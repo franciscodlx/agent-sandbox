@@ -1,11 +1,18 @@
-# Sandbox en modo producción local. La iteración 5 añade el MCP Gateway delante.
+# Sandbox en modo producción local + observabilidad (ADR 0010). Detrás del MCP Gateway: integration/gateway.
+#
+#   127.0.0.1:7780  /mcp del sandbox      127.0.0.1:7781  /metrics (Prometheus)
+#   127.0.0.1:7786  Jaeger (trazas)       127.0.0.1:7790  Prometheus (consultas y alertas)
 services:
   agent-sandbox:
     build: .
     image: agent-sandbox:dev
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      RUST_LOG: info
     ports:
       # Solo en localhost; 7780 en el host porque 7700 lo usa otro proyecto local.
       - "127.0.0.1:7780:7700"
+      - "127.0.0.1:7781:9700"
     volumes:
       - ./config/sandbox.docker.toml:/etc/agent-sandbox/sandbox.toml:ro
       - ./examples/data/volumes:/srv/volumes:ro
@@ -18,7 +25,20 @@ services:
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
+    depends_on: [jaeger]
     restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/jaeger:2.5.0
+    ports: ["127.0.0.1:7786:16686"]
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    volumes:
+      - ./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./ops/prometheus/rules.yml:/etc/prometheus/rules/rules.yml:ro
+    ports: ["127.0.0.1:7790:9090"]
+    depends_on: [agent-sandbox]
 
 volumes:
   sandbox-data:

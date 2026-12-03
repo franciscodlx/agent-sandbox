@@ -53,7 +53,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Cli, String> {
                 tenant: TenantId::parse("local").map_err(text)?,
                 subject: Subject::parse("cli").map_err(text)?,
             },
-            // El digest real lo calcula el almacén (iteración 4); aquí no se usa.
+            // Se reemplaza por el digest real al leer el módulo (el motor lo verifica).
             correlation: None,
             module: ModuleDigest::parse(&"0".repeat(64)).map_err(text)?,
             args: vec![path.rsplit('/').next().unwrap_or(&path).to_owned()],
@@ -215,7 +215,7 @@ async fn run(cli: Cli) -> Result<Termination, String> {
     let job = Job {
         execution_id,
         tenant: request.principal.tenant,
-        digest: request.module,
+        digest: sandbox_infrastructure::digest_of(&module),
         module,
         args: request.args,
         stdin: request.stdin,

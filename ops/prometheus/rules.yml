@@ -1,0 +1,50 @@
+# Reglas de grabación y alertas del agent-sandbox (ADR 0010).
+# Validar: scripts/check-ops.sh (promtool en Docker).
+groups:
+  - name: agent-sandbox.recording
+    rules:
+      - record: sandbox:module_cache_hit_ratio:rate5m
+        expr: |
+          sum(rate(sandbox_module_cache_total{result="hit"}[5m]))
+          / clamp_min(sum(rate(sandbox_module_cache_total[5m])), 1e-9)
+      - record: sandbox:execution_duration_seconds:p95_5m
+        expr: histogram_quantile(0.95, sum by (le, tenant) (rate(sandbox_execution_duration_seconds_bucket[5m])))
+      - record: sandbox:admission_rejection_ratio:rate5m
+        expr: |
+          sum by (tenant) (rate(sandbox_admission_rejections_total[5m]))
+          / clamp_min(
+              sum by (tenant) (rate(sandbox_admission_rejections_total[5m]))
+              + sum by (tenant) (rate(sandbox_executions_total[5m])), 1e-9)
+
+  - name: agent-sandbox.alerts
+    rules:
+      - alert: SandboxOverloaded
+        expr: sandbox:admission_rejection_ratio:rate5m > 0.05
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Más del 5% de las ejecuciones de {{ $labels.tenant }} se rechazan por sobrecarga"
+          description: "Subir admission.max_concurrent (y engine.pooling.max_instances) o el cupo del tenant, o escalar horizontalmente."
+      - alert: SandboxEngineErrors
+        expr: sum(rate(sandbox_executions_total{termination="engine_error"}[5m])) > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "El motor falla por causas del sistema (no del invitado)"
+          description: "Ver los logs (`fallo interno`) y la bitácora (`finished` con `error`)."
+      - alert: SandboxGatewayUnavailable
+        expr: |
+          sum(rate(sandbox_tool_calls_total{status="unavailable"}[5m]))
+          / clamp_min(sum(rate(sandbox_tool_calls_total[5m])), 1e-9) > 0.2
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Más del 20% de las llamadas a herramientas no obtienen respuesta del MCP Gateway"
+          description: "Ver `detail` de los eventos tool_completed en la bitácora (credenciales, red, 429)."
+      - alert: SandboxLowModuleCacheHitRatio
+        expr: sandbox:module_cache_hit_ratio:rate5m < 0.5 and sum(rate(sandbox_module_cache_total[5m])) > 1
+        for: 15m
+        labels: {severity: info}
+        annotations:
+          summary: "Menos de la mitad de las ejecuciones encuentran el módulo compilado en caché"
+          description: "Subir engine.module_cache_entries: cada fallo cuesta una compilación (decenas de ms o más)."

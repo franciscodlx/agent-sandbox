@@ -78,6 +78,7 @@ pub(crate) fn to_json(entry: &JournalEntry) -> Value {
         | JournalEntry::Denied { correlation, .. }
         | JournalEntry::Started { correlation, .. }
         | JournalEntry::Finished { correlation, .. }
+        | JournalEntry::Throttled { correlation, .. }
         | JournalEntry::ToolRequested { correlation, .. }
         | JournalEntry::ToolCompleted { correlation, .. } => correlation.as_ref().map(CorrelationId::as_str),
     };
@@ -128,6 +129,30 @@ pub(crate) fn to_json(entry: &JournalEntry) -> Value {
                 Err(error) => engine_error_json(error),
             },
         }),
+        JournalEntry::Throttled { .. }
+        | JournalEntry::ToolRequested { .. }
+        | JournalEntry::ToolCompleted { .. } => operational_json(entry),
+    };
+    value["at_ms"] = json!(now_ms());
+    value["correlation_id"] = json!(correlation);
+    value
+}
+
+/// Admisión y herramientas: eventos de una ejecución que no son su inicio ni su fin.
+fn operational_json(entry: &JournalEntry) -> Value {
+    match entry {
+        JournalEntry::Throttled {
+            principal,
+            digest,
+            reason,
+            ..
+        } => json!({
+            "event": "throttled",
+            "who": who(principal),
+            "module": digest.to_string(),
+            "scope": reason.as_str(),
+            "reason": reason.to_string(),
+        }),
         JournalEntry::ToolRequested {
             id,
             principal,
@@ -164,10 +189,8 @@ pub(crate) fn to_json(entry: &JournalEntry) -> Value {
             "elapsed_ms": u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             "detail": detail,
         }),
-    };
-    value["at_ms"] = json!(now_ms());
-    value["correlation_id"] = json!(correlation);
-    value
+        _ => Value::Null,
+    }
 }
 
 /// Capacidades concedidas por **nombre**: los valores de env no se registran.

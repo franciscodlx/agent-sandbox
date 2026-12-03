@@ -125,6 +125,14 @@ pub enum JournalEntry {
         /// `false` si la concesión de la ejecución no la incluye: no sale del sandbox.
         granted: bool,
     },
+    /// El control de admisión rechazó una ejecución autorizada (sobrecarga). No es una decisión
+    /// de seguridad, pero se audita: explica por qué un agente no obtuvo su ejecución.
+    Throttled {
+        correlation: Option<CorrelationId>,
+        principal: Principal,
+        digest: ModuleDigest,
+        reason: Overloaded,
+    },
     /// Resultado de una llamada que salió al gateway.
     ToolCompleted {
         correlation: Option<CorrelationId>,
@@ -216,4 +224,47 @@ pub enum ToolGatewayError {
 #[async_trait]
 pub trait ToolGateway: Send + Sync {
     async fn call(&self, invocation: &ToolInvocation) -> Result<ToolReply, ToolGatewayError>;
+}
+
+/// Por qué no se admitió una ejecución.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum Overloaded {
+    /// El tenant ya tiene `max` ejecuciones en curso (y no se liberó ninguna a tiempo).
+    #[error("el tenant ya tiene {max} ejecuciones en curso")]
+    Tenant { max: usize },
+    /// El sandbox está al máximo de ejecuciones simultáneas.
+    #[error("el sandbox está al máximo de {max} ejecuciones simultáneas")]
+    Global { max: usize },
+}
+
+impl Overloaded {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Overloaded::Tenant { .. } => "tenant",
+            Overloaded::Global { .. } => "global",
+        }
+    }
+}
+
+/// Permiso de ejecución: el cupo se libera al soltarlo (el campo solo se guarda por su `Drop`).
+pub struct AdmissionPermit(#[allow(dead_code)] Box<dyn Send + Sync>);
+
+impl AdmissionPermit {
+    pub fn new(guard: impl Send + Sync + 'static) -> Self {
+        Self(Box::new(guard))
+    }
+}
+
+impl fmt::Debug for AdmissionPermit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AdmissionPermit")
+    }
+}
+
+/// Control de admisión (ADR 0010): acota las ejecuciones simultáneas por tenant y en total,
+/// para que un tenant no acapare el host y la carga no crezca sin límite.
+#[async_trait]
+pub trait AdmissionControl: Send + Sync {
+    /// Espera un cupo un tiempo acotado; si no llega, rechaza.
+    async fn admit(&self, tenant: &TenantId) -> Result<AdmissionPermit, Overloaded>;
 }

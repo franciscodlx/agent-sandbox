@@ -37,17 +37,21 @@ crates/
 │   ├── files.rs            FileSet (Debug sin contenido)
 │   └── outcome.rs          Termination, Trap, BoundedBuffer, Artifacts, ResourceUsage
 ├── sandbox-application/    casos de uso + puertos
-│   ├── ports.rs            WasmEngine, ModuleRepository, PolicyRepository, ExecutionJournal, IdGenerator, ToolGateway
+│   ├── ports.rs            WasmEngine, ModuleRepository, PolicyRepository, ExecutionJournal, IdGenerator, ToolGateway,
+│   │                       AdmissionControl
 │   ├── tools.rs            ToolSession: presupuesto → forma → concesión → ToolRequested → gateway → ToolCompleted
 │   ├── upload_module.rs    tamaño → validación del binario → almacén → auditoría
-│   ├── run_in_sandbox.rs   política → módulo → Started → motor (con ToolSession) → Finished
+│   ├── run_in_sandbox.rs   política → módulo → admisión (o Throttled) → Started → motor (con ToolSession) → Finished
 │   └── describe_policy.rs  qué puede pedir el tenant
 ├── sandbox-infrastructure/ adaptadores
 │   ├── config.rs           TOML validado (deny_unknown_fields) → SandboxConfig + StaticPolicies (ADR 0007)
 │   ├── adapters/           FsModuleRepository (sha256, atómico), JsonlJournal (sin contenido), UuidIds,
-│   │                       McpGatewayTools (client_credentials por tenant, tools/call, ADR 0009)
+│   │                       McpGatewayTools (client_credentials por tenant, tools/call, ADR 0009),
+│   │                       SemaphoreAdmission (cupo por tenant + global, espera acotada, ADR 0010)
+│   ├── telemetry.rs        tracing + OTLP, Prometheus, MeteredJournal (métricas derivadas de la bitácora)
 │   └── wasm/               WasmtimeEngine (implementa WasmEngine, ADR 0005)
-        ├── engine.rs       compilar (lista blanca + instrumentación), Store por ejecución, clasificación
+        ├── engine.rs       compilar (lista blanca + instrumentación), Store por ejecución, clasificación, pool
+        ├── cache.rs        LRU de módulos compilados por digest (ADR 0010)
         ├── instrument.rs   reescritura del módulo: shims alrededor de escrituras WASI (ADR 0006)
         ├── disk_quota.rs   agent_sandbox::{admit_write, verify_disk, fd_replaced}: cuota antes de escribir
         ├── tools.rs        ABI del invitado agent_sandbox_tools::{call, read_result} → ToolSession
@@ -64,7 +68,7 @@ crates/
     ├── mcp/identity.rs     Principal desde _meta["io.mcp-gateway/identity"]
     ├── mcp/dto.rs          contrato del agente ↔ dominio (validación acumulada)
     ├── mcp/errors.rs       isError con códigos estables
-    └── main.rs             CLI: serve · check-config · token generate|hash
+    └── main.rs             CLI: serve (+ /metrics en server.metrics_listen) · check-config · token generate|hash · healthcheck
 ```
 
 ## Una llamada MCP
@@ -84,12 +88,14 @@ POST /mcp  Authorization: Bearer <credencial del gateway>
 ```
 WasmtimeEngine::execute(Job)
   1. (volúmenes sin raíz configurada → CapabilityUnavailable)
-  2. analizar · importaciones ⊆ WASI p1 + agent_sandbox_tools · instrumentar escrituras · compilar · exporta _start
+  2. digest recalculado = digest del trabajo · caché por digest; si falla: analizar · importaciones ⊆
+     WASI p1 + agent_sandbox_tools · instrumentar escrituras · compilar (spawn_blocking) · exporta _start
   3. sistema de archivos (spawn_blocking): espacio de trabajo con archivos de entrada (fd 3),
      volúmenes del tenant <raíz>/tenant-<hex> en el orden pedido; línea base de disco
   4. WasiCtx: args, stdin, stdout/stderr acotados, solo env concedido, preaperturas concedidas,
      reloj virtual y azar con semilla salvo capacidad; sin red
-  5. Store nuevo: limitador de memoria, combustible, presupuesto de disco, sesión de herramientas, deadline
+  5. Store nuevo (ranura del pool si está activo): limitador de memoria, combustible, presupuesto de
+     disco, sesión de herramientas, deadline
   6. select! { invitado · deadline (esperas en el host) · vigilancia de disco (entradas) }
        └ invitado: instantiate_async + _start.call_async
            ← épocas: cede cada tick, Interrupt al deadline
@@ -120,6 +126,12 @@ WasmtimeEngine::execute(Job)
 | Una herramienta sale solo si la política la permite **y** el run la pidió | `ToolSession` + `Grant` + tests |
 | Ninguna llamada a herramienta sin auditoría previa | `ToolRequested` antes del gateway + test |
 | Un módulo no puede sondear herramientas en bucle | Todo intento cuenta contra `limits.tool_calls` |
+| La caché nunca ejecuta otro código que el de los bytes del trabajo | Digest recalculado en cada ejecución + test |
+| Un tenant no acapara el host | `SemaphoreAdmission`: cupo por tenant antes que el global |
+| Una petición inválida no ocupa cupo | Admisión después de la política y del módulo + test |
+| El pool nunca es quien rechaza | Config: `max_concurrent ≤ max_instances`, techos de memoria ≤ ranura |
+| Métricas y auditoría cuentan lo mismo | `MeteredJournal` cuenta solo eventos registrados |
+| El invitado no puede inflar la cardinalidad de métricas | Herramientas negadas se etiquetan `-` |
 | El secreto del cliente de servicio no llega al invitado ni a la bitácora | Vive en el adaptador (`Secret`, `Debug` oculto); el invitado solo ve resultados |
 
 ## Decisiones
@@ -133,3 +145,4 @@ WasmtimeEngine::execute(Job)
 - [ADR 0007](adr/0007-servidor-mcp-y-confianza-con-el-gateway.md) — Servidor MCP sin sesión, confianza delegada en el gateway, configuración y bitácora.
 - [ADR 0008](adr/0008-integracion-con-el-mcp-gateway.md) — Integración con el gateway: topología, secretos en Vault, riesgo, auditoría cruzada.
 - [ADR 0009](adr/0009-herramientas-desde-el-invitado.md) — Herramientas desde el invitado: ABI `agent_sandbox_tools`, `ToolSession`, cliente de servicio por tenant (sin delegación del usuario aún).
+- [ADR 0010](adr/0010-rendimiento-y-operacion.md) — Caché de módulos compilados, pool de instancias, control de admisión y observabilidad (OTLP + Prometheus).

@@ -22,6 +22,7 @@ agente ─▶ MCP Gateway ─▶ agent-sandbox ─▶ [ política → autorizaci
 | Bucle infinito | Combustible (determinista) + épocas (tiempo real) (ADR 0004). |
 | Agota la memoria | Limitador de memoria por ejecución. |
 | Inunda la salida | Búferes acotados con marca `truncated`. |
+| Acapara el host con ejecuciones simultáneas | Admisión con cupo por tenant y global, espera acotada y `overloaded` reintentable (ADR 0010). |
 | Un tenant usa módulos de otro | Almacén direccionado por contenido y particionado por tenant. |
 | Usa herramientas que no debe, o sin parar | Solo las que la política permite **y** el `run` pide; presupuesto `tool_calls` que cuenta cada intento; el gateway vuelve a autorizar (ADR 0009). |
 | "¿Quién ejecutó qué, con qué permisos?" | Bitácora: subida, rechazo, inicio (con autorización completa), cada herramienta pedida y su resultado, y fin. |
@@ -29,9 +30,10 @@ agente ─▶ MCP Gateway ─▶ agent-sandbox ─▶ [ política → autorizaci
 ## Empezar
 
 ```bash
-docker compose up -d --build     # servidor MCP en 127.0.0.1:7780 (contenedor de solo lectura, sin capacidades)
+docker compose up -d --build     # /mcp en 127.0.0.1:7780 · /metrics :7781 · Jaeger :7786 · Prometheus :7790
 scripts/build-guests.sh          # invitados de ejemplo (Rust → wasm32-wasip1)
 scripts/demo-mcp.sh              # describe_policy → upload_module → run, denegaciones, aislamiento entre tenants
+scripts/demo-ops.sh              # caché de módulos, overloaded, métricas, reglas/alertas y trazas
 ```
 
 ### Detrás del MCP Gateway (como se usa de verdad)
@@ -83,8 +85,8 @@ Se construye por iteraciones; cada una deja `scripts/check.sh` en verde.
 | 4 | Servidor MCP (rmcp, Streamable HTTP sin sesión, host `:7780`): `describe_policy`, `upload_module`, `run`; credencial de servicio + identidad en `_meta`; políticas TOML; almacén y bitácora; Docker endurecido; ADR 0007 | ✅ |
 | 5 | Integración con MCP Gateway: stack conjunto (sandbox no publicado), credencial en Vault, upstream + rol por API, doble autorización, auditorías cruzadas por `requestId`, ADR 0008 | ✅ |
 | 6 | Herramientas desde el invitado: ABI `agent_sandbox_tools`, `ToolSession` (concesión, presupuesto `tool_calls`, auditoría antes y después), cliente de servicio por tenant con `client_credentials`, `X-Request-Id` cruzado, ADR 0009 | ✅ |
-| 7 | Rendimiento y operación: caché de módulos compilados, pooling allocator, control de admisión, OpenTelemetry + Prometheus | ⏳ |
-| 8 | Runtimes de lenguaje: JavaScript/Python compilados a Wasm para código generado por agentes | |
+| 7 | Rendimiento y operación: caché de módulos compilados por digest (p50 24 ms → 0.2 ms), pool de instancias, admisión por tenant + global (`overloaded`), métricas Prometheus derivadas de la bitácora, trazas OTLP con `traceparent` hacia el gateway, alertas validadas con promtool, ADR 0010 | ✅ |
+| 8 | Runtimes de lenguaje: JavaScript/Python compilados a Wasm para código generado por agentes | ⏳ |
 | 9 | Endurecimiento: contenedor sin privilegios, seccomp, fuzzing de la política, CI | |
 
 ## Desarrollo
@@ -97,6 +99,9 @@ scripts/cargo.sh test -p sandbox-domain    # solo reglas de dominio
 scripts/build-guests.sh                    # compila los invitados de ejemplo (Rust → wasm32-wasip1)
 scripts/demo-engine.sh                     # recorrido: límites, traps, intento de escape
 scripts/demo-volumes.sh                    # volumen ro, espacio de trabajo, artefactos, cuota de disco
+scripts/check-ops.sh                       # promtool: reglas y alertas de ops/prometheus
+scripts/cargo.sh run --release -q -p sandbox-infrastructure --example bench -- \
+  examples/guests/target/wasm32-wasip1/release/fib.wasm --runs 200 --concurrency 4 -- 20   # sin caché / caché / pool
 scripts/cargo.sh run -q -p sandbox-server -- check-config --config config/sandbox.example.toml
 scripts/cargo.sh run -q -p sandbox-server -- token generate   # credencial de servicio + hash
 DOCKER_ARGS="-p 127.0.0.1:7780:7780" scripts/cargo.sh run -q -p sandbox-server -- serve \

@@ -8,7 +8,7 @@ use sandbox_application::ports::Job;
 use sandbox_application::tools::ToolSession;
 use sandbox_domain::{
     Access, CapabilityRequest, EnvName, ExecutionId, ExecutionRequest, FileSet, LimitPolicy, LimitRequest,
-    ModuleDigest, Principal, ResourceLimits, SandboxPolicy, Subject, TenantId, ToolName, VolumeName,
+    Principal, ResourceLimits, SandboxPolicy, Subject, TenantId, ToolName, VolumeName,
 };
 
 pub const MIB: u64 = 1024 * 1024;
@@ -51,7 +51,7 @@ pub fn job_for(tenant: &str, module: Arc<[u8]>, configure: impl FnOnce(&mut Exec
             subject: Subject::parse("tests").unwrap(),
         },
         correlation: None,
-        module: ModuleDigest::parse(&"0".repeat(64)).unwrap(),
+        module: sandbox_infrastructure::digest_of(&module),
         args: vec!["guest".into()],
         stdin: Vec::new(),
         files: FileSet::new(),

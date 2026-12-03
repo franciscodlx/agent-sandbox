@@ -22,6 +22,7 @@ use sandbox_application::ports::ModuleBytes;
 use sandbox_application::{DescribePolicy, RunInSandbox, UploadModule};
 use sandbox_domain::CorrelationId;
 use serde::Serialize;
+use tracing::Instrument as _;
 
 use self::dto::{PolicyOutput, RunInput, RunOutput, UploadInput, UploadOutput};
 use self::errors::ToolFailure;
@@ -138,11 +139,23 @@ impl SandboxTools {
         )
     )]
     async fn run(&self, meta: RequestMetaObject, Parameters(input): Parameters<RunInput>) -> ToolResult {
+        let span = tracing::info_span!(
+            "sandbox.run",
+            tenant = tracing::field::Empty,
+            correlation_id = tracing::field::Empty,
+            execution_id = tracing::field::Empty,
+        );
         let outcome = async {
             let caller = caller_from(&meta)?;
+            let current = tracing::Span::current();
+            current.record("tenant", caller.principal.tenant.as_str());
+            if let Some(correlation) = &caller.correlation {
+                current.record("correlation_id", correlation.as_str());
+            }
             let (tenant, correlation) = (caller.principal.tenant.clone(), caller.correlation.clone());
             let request = input.into_request(caller).map_err(ToolFailure::invalid_input)?;
             let report = self.services.run.run(request).await?;
+            tracing::Span::current().record("execution_id", report.id.as_str());
             tracing::info!(
                 tenant = %tenant,
                 correlation_id = correlation.as_ref().map(CorrelationId::as_str),
@@ -157,7 +170,8 @@ impl SandboxTools {
                 report.outcome,
             ))
         };
-        Ok(respond(outcome.await.inspect_err(|f: &ToolFailure| {
+        let result = outcome.instrument(span).await;
+        Ok(respond(result.inspect_err(|f: &ToolFailure| {
             tracing::info!(code = f.code(), "ejecución rechazada");
         })))
     }

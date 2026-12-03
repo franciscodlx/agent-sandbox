@@ -6,8 +6,8 @@ use sandbox_application::RunError;
 use sandbox_application::ports::{EngineError, JournalEntry};
 use sandbox_domain::{LimitKind, PolicyViolation, SandboxPolicy, Termination};
 use support::{
-    MemoryPolicies, RecordingJournal, ScriptedEngine, WASM, World, limit_policy, ok_outcome, principal,
-    request,
+    CountingAdmission, MemoryPolicies, RecordingJournal, ScriptedEngine, WASM, World, limit_policy,
+    ok_outcome, principal, request,
 };
 
 fn world_with(engine: ScriptedEngine, journal: RecordingJournal) -> World {
@@ -205,4 +205,65 @@ async fn the_callers_correlation_id_reaches_every_audit_event() {
         })
         .collect();
     assert_eq!(correlations, ["gw-req-42", "gw-req-42"]);
+}
+
+#[tokio::test]
+async fn an_overloaded_sandbox_rejects_before_starting_and_says_why() {
+    let world = world_with(
+        ScriptedEngine::returning(Ok(ok_outcome(""))),
+        RecordingJournal::default(),
+    )
+    .with_admission(CountingAdmission::new(0));
+    let digest = upload(&world, "acme").await;
+
+    let error = world
+        .runner()
+        .run(request(principal("acme"), digest))
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        RunError::Overloaded(sandbox_application::ports::Overloaded::Tenant { max: 0 })
+    );
+    assert!(world.engine.jobs.lock().unwrap().is_empty());
+    assert_eq!(world.journal_kinds(), ["stored", "throttled"]);
+}
+
+#[tokio::test]
+async fn invalid_requests_never_take_a_slot_and_slots_are_released() {
+    let world = world_with(
+        ScriptedEngine::returning(Ok(ok_outcome(""))),
+        RecordingJournal::default(),
+    )
+    .with_admission(CountingAdmission::new(1));
+    let digest = upload(&world, "acme").await;
+
+    let mut denied = request(principal("acme"), digest.clone());
+    denied.capabilities.wall_clock = true;
+    assert!(matches!(
+        world.runner().run(denied).await,
+        Err(RunError::Denied(_))
+    ));
+    assert_eq!(
+        world.admission.peak.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "sin cupo"
+    );
+
+    for _ in 0..2 {
+        world
+            .runner()
+            .run(request(principal("acme"), digest.clone()))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        world
+            .admission
+            .in_flight
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "liberado"
+    );
 }

@@ -1,5 +1,6 @@
 //! `WasmEngine` sobre Wasmtime: un `Store` nuevo por ejecución, WASI preview 1 con solo las
-//! capacidades concedidas, y los límites del ADR 0004 (más disco, ADR 0006).
+//! capacidades concedidas, y los límites del ADR 0004 (más disco, ADR 0006). Módulos compilados
+//! en caché por digest y, opcionalmente, instancias desde un pool preasignado (ADR 0010).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -8,19 +9,25 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use metrics::histogram;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use sandbox_application::ports::{EngineError, Job, ModuleRejected, WasmEngine};
+use sandbox_application::ports::{EngineError, Job, ModuleBytes, ModuleRejected, WasmEngine};
 use sandbox_application::tools::ToolSession;
 use sandbox_domain::{
-    Artifacts, ExecutionId, ExecutionOutcome, FileSet, LimitKind, Principal, ResourceLimits, ResourceUsage,
-    Subject, TenantId, Termination, Trap,
+    Artifacts, ExecutionId, ExecutionOutcome, FileSet, LimitKind, ModuleDigest, Principal, ResourceLimits,
+    ResourceUsage, Subject, TenantId, Termination, Trap,
 };
-use wasmtime::{AsContext, Config, Engine, ExternType, Linker, Module, Store, UpdateDeadline};
+use tracing::Instrument as _;
+use wasmtime::{
+    AsContext, Config, Engine, ExternType, InstanceAllocationStrategy, Linker, Module,
+    PoolingAllocationConfig, Store, UpdateDeadline,
+};
 use wasmtime_wasi::p1::WasiP1Ctx;
 use wasmtime_wasi::p2::pipe::MemoryInputPipe;
 use wasmtime_wasi::{I32Exit, WasiCtxBuilder};
 
+use super::cache::ModuleCache;
 use super::clock::VirtualClock;
 use super::disk_quota::{self, DiskBudget, DiskQuotaExceeded};
 use super::filesystem::{DiskUsage, PreparedFs, VolumeSettings, measure};
@@ -30,6 +37,7 @@ use super::output::CappedPipe;
 use super::state::GuestState;
 use super::ticker::EpochTicker;
 use super::tools;
+use crate::adapters::digest_of;
 
 /// Función de entrada de un módulo WASI "comando".
 const ENTRYPOINT: &str = "_start";
@@ -47,6 +55,20 @@ pub struct EngineSettings {
     pub max_table_elements: usize,
     /// Volúmenes del host y espacios de trabajo.
     pub volumes: VolumeSettings,
+    /// Módulos compilados que se conservan (LRU). 0 = compilar en cada ejecución.
+    pub module_cache_entries: usize,
+    /// Instancias desde un pool preasignado en lugar de `mmap` por ejecución. `None` = bajo demanda.
+    pub pooling: Option<PoolingSettings>,
+}
+
+/// Pool de instancias (ADR 0010). Reserva memoria **virtual** para `max_instances` ranuras.
+///
+/// Invariantes que valida la configuración: ningún techo de memoria de un tenant supera
+/// `max_memory_bytes`, y el control de admisión no admite más de `max_instances` ejecuciones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolingSettings {
+    pub max_instances: u32,
+    pub max_memory_bytes: u64,
 }
 
 impl Default for EngineSettings {
@@ -56,6 +78,8 @@ impl Default for EngineSettings {
             max_wasm_stack: 512 * 1024,
             max_table_elements: 10_000,
             volumes: VolumeSettings::default(),
+            module_cache_entries: 64,
+            pooling: None,
         }
     }
 }
@@ -74,6 +98,7 @@ struct Inner {
     /// `(módulo, nombre)` de cada función que un módulo **puede importar**: WASI y
     /// `agent_sandbox_tools`. Las de contabilidad las añade la instrumentación, nunca el autor.
     supported_imports: BTreeSet<(String, String)>,
+    cache: ModuleCache,
     settings: EngineSettings,
     _ticker: EpochTicker,
 }
@@ -93,6 +118,9 @@ impl WasmtimeEngine {
             .consume_fuel(true)
             .epoch_interruption(true)
             .max_wasm_stack(settings.max_wasm_stack);
+        if let Some(pool) = settings.pooling {
+            config.allocation_strategy(InstanceAllocationStrategy::Pooling(pooling(pool, &settings)?));
+        }
         let engine = Engine::new(&config).map_err(internal)?;
 
         let mut linker = Linker::new(&engine);
@@ -114,6 +142,7 @@ impl WasmtimeEngine {
                 engine,
                 linker,
                 supported_imports,
+                cache: ModuleCache::new(settings.module_cache_entries),
                 settings,
                 _ticker: ticker,
             }),
@@ -123,15 +152,29 @@ impl WasmtimeEngine {
 
 #[async_trait]
 impl WasmEngine for WasmtimeEngine {
+    /// Valida compilando, y deja el módulo en caché: subir y luego ejecutar no compila dos veces.
     fn validate(&self, bytes: &[u8]) -> Result<(), ModuleRejected> {
-        self.inner.compile(bytes).map(drop).map_err(|error| match error {
+        let digest = digest_of(bytes);
+        if self.inner.cache.get(&digest).is_some() {
+            return Ok(());
+        }
+        let module = self.inner.compile_timed(bytes).map_err(|error| match error {
             EngineError::Rejected(rejected) => rejected,
             other => ModuleRejected(other.to_string()),
-        })
+        })?;
+        self.inner.cache.insert(digest, module);
+        Ok(())
     }
 
     async fn execute(&self, job: Job) -> Result<ExecutionOutcome, EngineError> {
-        self.inner.run(job).await
+        let span = tracing::info_span!(
+            "wasm.execute",
+            execution_id = %job.execution_id,
+            module = %job.digest,
+            cache_hit = tracing::field::Empty,
+            termination = tracing::field::Empty,
+        );
+        Inner::run(&self.inner, job).instrument(span).await
     }
 }
 
@@ -175,9 +218,48 @@ impl Inner {
         }
     }
 
-    async fn run(&self, job: Job) -> Result<ExecutionOutcome, EngineError> {
+    /// Compila midiendo la duración.
+    fn compile_timed(&self, bytes: &[u8]) -> Result<Module, EngineError> {
+        let started = Instant::now();
+        let module = self.compile(bytes)?;
+        histogram!("sandbox_compile_duration_seconds").record(started.elapsed().as_secs_f64());
+        Ok(module)
+    }
+
+    /// Módulo compilado de la caché o, si no está, compilado fuera del runtime async (Cranelift
+    /// ocupa CPU durante milisegundos o segundos y no debe bloquear otras ejecuciones).
+    ///
+    /// La clave es el digest **recalculado** de los bytes: la caché nunca confía en el digest que
+    /// trae el trabajo (un almacén corrupto ejecutaría otro código). Que no coincidan es un fallo
+    /// del sistema, no del invitado.
+    async fn module_for(
+        self: &Arc<Self>,
+        claimed: &ModuleDigest,
+        bytes: &ModuleBytes,
+    ) -> Result<Module, EngineError> {
+        let digest = &digest_of(bytes);
+        if digest != claimed {
+            return Err(EngineError::Internal(format!(
+                "el módulo no corresponde a su digest ({claimed} ≠ {digest})"
+            )));
+        }
+        let hit = self.cache.get(digest);
+        tracing::Span::current().record("cache_hit", hit.is_some());
+        if let Some(module) = hit {
+            return Ok(module);
+        }
+        let inner = Arc::clone(self);
+        let source = bytes.clone();
+        let module = tokio::task::spawn_blocking(move || inner.compile_timed(&source))
+            .await
+            .map_err(internal)??;
+        self.cache.insert(digest.clone(), module.clone());
+        Ok(module)
+    }
+
+    async fn run(self: &Arc<Self>, job: Job) -> Result<ExecutionOutcome, EngineError> {
         let limits = job.authorization.limits();
-        let module = self.compile(&job.module)?;
+        let module = self.module_for(&job.digest, &job.module).await?;
         let fs = self.prepare_fs(&job).await?;
 
         let stdout = CappedPipe::new(limits.output_bytes);
@@ -244,6 +326,7 @@ impl Inner {
         };
         let wall_time = started.elapsed();
         drop(store);
+        tracing::Span::current().record("termination", tracing::field::display(&termination));
 
         let (termination, artifacts) = self.finish_fs(fs, termination, job.files, limits).await?;
         Ok(ExecutionOutcome {
@@ -386,6 +469,24 @@ async fn watch_disk(writable: Vec<PathBuf>, baseline: u64, limit: u64, settings:
 
 fn exceeds(usage: DiskUsage, baseline: u64, limit: u64, settings: &VolumeSettings) -> bool {
     usage.entries > settings.max_entries || usage.bytes.saturating_sub(baseline) > limit
+}
+
+/// Configuración del pool: ranuras para `max_instances` ejecuciones de un módulo con una
+/// memoria y una tabla (lo que admite la lista blanca de módulos WASI comando).
+fn pooling(pool: PoolingSettings, settings: &EngineSettings) -> Result<PoolingAllocationConfig, EngineError> {
+    let max_memory = usize::try_from(pool.max_memory_bytes)
+        .map_err(|_| EngineError::Internal("pooling.max_memory_bytes no cabe en usize".into()))?;
+    let mut config = PoolingAllocationConfig::default();
+    config
+        .total_core_instances(pool.max_instances)
+        .total_memories(pool.max_instances)
+        .total_tables(pool.max_instances)
+        .total_stacks(pool.max_instances)
+        .max_memories_per_module(1)
+        .max_tables_per_module(1)
+        .max_memory_size(max_memory)
+        .table_elements(settings.max_table_elements);
+    Ok(config)
 }
 
 /// Identidad de relleno para enumerar las importaciones del linker (nunca ejecuta nada).

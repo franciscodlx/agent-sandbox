@@ -6,7 +6,8 @@
 //! - **Protocolo:** `tools/call` JSON-RPC sobre Streamable HTTP sin sesión (el gateway es
 //!   stateless, ADR 004 del gateway). Respuesta JSON o SSE con un único evento.
 //! - **Trazabilidad:** `X-Request-Id: <ejecución>.t<n>`, que el gateway guarda como `requestId` en
-//!   su auditoría; en `_meta` viaja el origen (ejecución, correlación y sujeto) como contexto.
+//!   su auditoría; en `_meta` viaja el origen (ejecución, correlación y sujeto) como contexto; y
+//!   `traceparent` (W3C) con la traza en curso (ADR 0010).
 //! - **Sin reintentos** de `tools/call` (las herramientas pueden no ser idempotentes), salvo un
 //!   401: con el token vencido el gateway no ejecutó nada, así que se renueva y se repite una vez.
 
@@ -21,6 +22,7 @@ use sandbox_domain::{CorrelationId, TenantId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use tracing::Instrument as _;
 
 /// Versión del protocolo MCP que habla este cliente.
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -166,6 +168,9 @@ impl McpGatewayTools {
         if let Some(id) = request_id(invocation) {
             request = request.header("x-request-id", id);
         }
+        for (name, value) in crate::telemetry::trace_headers() {
+            request = request.header(name, value);
+        }
         request.send().await.map_err(|e| unavailable("tools/call", &e))
     }
 }
@@ -173,6 +178,29 @@ impl McpGatewayTools {
 #[async_trait]
 impl ToolGateway for McpGatewayTools {
     async fn call(&self, invocation: &ToolInvocation) -> Result<ToolReply, ToolGatewayError> {
+        let span = tracing::info_span!(
+            "gateway.tools_call",
+            tool = %invocation.tool,
+            sequence = invocation.sequence,
+            outcome = tracing::field::Empty,
+        );
+        let result = self.call_inner(invocation).instrument(span.clone()).await;
+        span.record(
+            "outcome",
+            match &result {
+                Ok(reply) if reply.is_error => "tool_error",
+                Ok(_) => "ok",
+                Err(ToolGatewayError::InvalidArguments(_)) => "invalid_arguments",
+                Err(ToolGatewayError::RateLimited) => "rate_limited",
+                Err(ToolGatewayError::Unavailable(_)) => "unavailable",
+            },
+        );
+        result
+    }
+}
+
+impl McpGatewayTools {
+    async fn call_inner(&self, invocation: &ToolInvocation) -> Result<ToolReply, ToolGatewayError> {
         let arguments: Value = serde_json::from_slice(&invocation.arguments)
             .map_err(|e| ToolGatewayError::InvalidArguments(format!("no son JSON: {e}")))?;
         if !arguments.is_object() {

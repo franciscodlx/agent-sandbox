@@ -9,5 +9,5 @@ pub mod tools;
 mod upload_module;
 
 pub use describe_policy::{DescribeError, DescribePolicy};
-pub use run_in_sandbox::{ExecutionReport, RunError, RunInSandbox};
+pub use run_in_sandbox::{ExecutionReport, RunDependencies, RunError, RunInSandbox};
 pub use upload_module::{UploadError, UploadModule};

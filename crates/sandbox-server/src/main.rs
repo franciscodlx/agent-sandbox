@@ -15,9 +15,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use sandbox_infrastructure::SandboxConfig;
+use sandbox_infrastructure::telemetry::{TelemetryConfig, TelemetryGuard, init_tracing, install_prometheus};
 use sandbox_server::auth::{ServiceTokens, hash_token};
-use sandbox_server::{MCP_PATH, http_settings, router, services};
-use tracing_subscriber::EnvFilter;
+use sandbox_server::{MCP_PATH, http_settings, metrics_router, router, services};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -65,14 +65,16 @@ enum TokenAction {
     Hash,
 }
 
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
-    if std::env::var("LOG_FORMAT").is_ok_and(|format| format == "json") {
-        builder.json().init();
-    } else {
-        builder.init();
-    }
+/// Logs (texto o JSON con `LOG_FORMAT=json`) y trazas OTLP si hay `OTEL_EXPORTER_OTLP_ENDPOINT`.
+fn init_telemetry() -> Result<TelemetryGuard, String> {
+    init_tracing(&TelemetryConfig {
+        service_name: std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "agent-sandbox".into()),
+        json_logs: std::env::var("LOG_FORMAT").is_ok_and(|format| format == "json"),
+        otlp_endpoint: std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+            .ok()
+            .filter(|endpoint| !endpoint.is_empty()),
+    })
+    .map_err(|e| e.to_string())
 }
 
 fn load(path: &Path) -> Result<SandboxConfig, String> {
@@ -83,6 +85,18 @@ async fn serve(path: &Path, listen: Option<SocketAddr>) -> Result<(), String> {
     let mut config = load(path)?;
     if let Some(listen) = listen {
         config.listen = listen;
+    }
+    if let Some(address) = config.metrics_listen {
+        let handle = install_prometheus().map_err(|e| e.to_string())?;
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .map_err(|e| format!("{address}: {e}"))?;
+        tracing::info!(addr = %address, "métricas en /metrics");
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, metrics_router(handle)).await {
+                tracing::error!(%error, "el servidor de métricas se detuvo");
+            }
+        });
     }
     let services = services(&config).await.map_err(|e| e.to_string())?;
     let app = router(
@@ -98,6 +112,9 @@ async fn serve(path: &Path, listen: Option<SocketAddr>) -> Result<(), String> {
         path = MCP_PATH,
         tenants = config.policies.tenants().len(),
         gateway = config.gateway.as_ref().map(|g| g.base_url.as_str()),
+        max_concurrent = config.admission.max_concurrent,
+        pooling = config.engine.pooling.is_some(),
+        module_cache = config.engine.module_cache_entries,
         "agent-sandbox escuchando"
     );
     axum::serve(listener, app)
@@ -157,10 +174,11 @@ fn generate_token() -> String {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Serve { config, listen } => {
-            init_tracing();
-            serve(&config, listen).await
-        }
+        Command::Serve { config, listen } => match init_telemetry() {
+            // El guardia vive mientras sirve: al soltarse vacía las trazas pendientes.
+            Ok(_guard) => serve(&config, listen).await,
+            Err(error) => Err(error),
+        },
         Command::CheckConfig { config } => load(&config).map(|loaded| {
             println!(
                 "✓ configuración válida: {} tenant(s), escucha en {}",

@@ -8,8 +8,8 @@ use sandbox_domain::{
 use thiserror::Error;
 
 use crate::ports::{
-    EngineError, ExecutionJournal, IdGenerator, Job, JournalEntry, ModuleRepository, PolicyRepository,
-    PortError, ToolGateway, WasmEngine,
+    AdmissionControl, EngineError, ExecutionJournal, IdGenerator, Job, JournalEntry, ModuleRepository,
+    Overloaded, PolicyRepository, PortError, ToolGateway, WasmEngine,
 };
 use crate::tools::{SessionScope, ToolSession};
 
@@ -22,6 +22,9 @@ pub enum RunError {
     /// Mismo error si no existe o es de otro tenant: no se revela qué digests existen.
     #[error("módulo {0} no encontrado")]
     ModuleNotFound(ModuleDigest),
+    /// Sobrecarga: reintentable. La petición era válida.
+    #[error(transparent)]
+    Overloaded(#[from] Overloaded),
     #[error(transparent)]
     Engine(#[from] EngineError),
     #[error("fallo de infraestructura: {0}")]
@@ -36,14 +39,27 @@ pub struct ExecutionReport {
     pub outcome: ExecutionOutcome,
 }
 
+/// Puertos que necesita [`RunInSandbox`], con nombre para que el cableado se lea solo.
+#[derive(Clone)]
+pub struct RunDependencies {
+    pub policies: Arc<dyn PolicyRepository>,
+    pub modules: Arc<dyn ModuleRepository>,
+    pub engine: Arc<dyn WasmEngine>,
+    pub journal: Arc<dyn ExecutionJournal>,
+    pub ids: Arc<dyn IdGenerator>,
+    pub tools: Arc<dyn ToolGateway>,
+    pub admission: Arc<dyn AdmissionControl>,
+}
+
+impl std::fmt::Debug for RunDependencies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunDependencies").finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 pub struct RunInSandbox {
-    policies: Arc<dyn PolicyRepository>,
-    modules: Arc<dyn ModuleRepository>,
-    engine: Arc<dyn WasmEngine>,
-    journal: Arc<dyn ExecutionJournal>,
-    ids: Arc<dyn IdGenerator>,
-    tools: Arc<dyn ToolGateway>,
+    deps: RunDependencies,
 }
 
 impl std::fmt::Debug for RunInSandbox {
@@ -53,31 +69,20 @@ impl std::fmt::Debug for RunInSandbox {
 }
 
 impl RunInSandbox {
-    pub fn new(
-        policies: Arc<dyn PolicyRepository>,
-        modules: Arc<dyn ModuleRepository>,
-        engine: Arc<dyn WasmEngine>,
-        journal: Arc<dyn ExecutionJournal>,
-        ids: Arc<dyn IdGenerator>,
-        tools: Arc<dyn ToolGateway>,
-    ) -> Self {
-        Self {
-            policies,
-            modules,
-            engine,
-            journal,
-            ids,
-            tools,
-        }
+    pub fn new(deps: RunDependencies) -> Self {
+        Self { deps }
     }
 
-    /// política → autorización → módulo → auditoría de inicio → motor → auditoría de fin.
+    /// política → autorización → módulo → admisión → auditoría de inicio → motor → auditoría de fin.
     ///
     /// Invariante: no hay ejecución sin un `Started` registrado antes y sin un `Finished` después.
+    /// La admisión va después de la política y del módulo: una petición inválida no ocupa cupo
+    /// ni espera en cola.
     pub async fn run(&self, request: ExecutionRequest) -> Result<ExecutionReport, RunError> {
         let principal = request.principal.clone();
         let correlation = request.correlation.clone();
         let policy = self
+            .deps
             .policies
             .policy_for(&principal.tenant)
             .await?
@@ -86,7 +91,8 @@ impl RunInSandbox {
         let authorization = match policy.authorize(&request) {
             Ok(authorization) => authorization,
             Err(violations) => {
-                self.journal
+                self.deps
+                    .journal
                     .record(JournalEntry::Denied {
                         correlation,
                         principal,
@@ -99,13 +105,32 @@ impl RunInSandbox {
         };
 
         let module = self
+            .deps
             .modules
             .load(&principal.tenant, &request.module)
             .await?
             .ok_or_else(|| RunError::ModuleNotFound(request.module.clone()))?;
 
-        let id = self.ids.execution_id();
-        self.journal
+        // El cupo se mantiene hasta que el motor termina (se suelta al salir de la función).
+        let _permit = match self.deps.admission.admit(&principal.tenant).await {
+            Ok(permit) => permit,
+            Err(reason) => {
+                self.deps
+                    .journal
+                    .record(JournalEntry::Throttled {
+                        correlation,
+                        principal,
+                        digest: request.module,
+                        reason,
+                    })
+                    .await?;
+                return Err(RunError::Overloaded(reason));
+            }
+        };
+
+        let id = self.deps.ids.execution_id();
+        self.deps
+            .journal
             .record(JournalEntry::Started {
                 correlation: correlation.clone(),
                 id: id.clone(),
@@ -116,8 +141,8 @@ impl RunInSandbox {
             .await?;
 
         let tools = ToolSession::new(
-            self.tools.clone(),
-            self.journal.clone(),
+            self.deps.tools.clone(),
+            self.deps.journal.clone(),
             SessionScope {
                 principal: principal.clone(),
                 execution_id: id.clone(),
@@ -127,6 +152,7 @@ impl RunInSandbox {
             },
         );
         let result = self
+            .deps
             .engine
             .execute(Job {
                 execution_id: id.clone(),
@@ -141,7 +167,8 @@ impl RunInSandbox {
             })
             .await;
 
-        self.journal
+        self.deps
+            .journal
             .record(JournalEntry::Finished {
                 correlation,
                 id: id.clone(),

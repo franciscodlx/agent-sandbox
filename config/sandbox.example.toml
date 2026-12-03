@@ -10,6 +10,14 @@ max_module_kib = 8192
 # Genera una con: agent-sandbox token generate
 # Esta es la de desarrollo: "sbx_dev_solo_para_desarrollo_local_no_usar_en_prod"
 service_token_sha256 = ["a810695fa5b1ba09fe6c7440b3c64310ba748763e6d0df1b4f4ca79351a20579"]
+# /metrics (Prometheus) en otra dirección que /mcp (ADR 0010). Comentado = no se sirven.
+# metrics_listen = "127.0.0.1:7781"
+
+# Ejecuciones simultáneas (ADR 0010). Valores por defecto:
+# [admission]
+# max_concurrent = 16
+# max_concurrent_per_tenant = 8     # cada tenant puede fijar el suyo con `max_concurrent`
+# queue_timeout_ms = 2_000          # espera máxima de un cupo; después, `overloaded`
 
 # Herramientas del invitado (ADR 0009): el módulo llama herramientas del MCP Gateway con la ABI
 # `agent_sandbox_tools`; el sandbox las pide como cliente de servicio del tenant. Descomenta y
@@ -27,6 +35,13 @@ journal_fsync = true
 epoch_tick_ms = 10
 disk_poll_ms = 25
 max_entries = 10000
+module_cache_entries = 64            # módulos compilados en memoria (0 = compilar siempre)
+
+# Pool de instancias (opcional): max_instances ≥ admission.max_concurrent y max_memory_mib ≥ el
+# techo de memoria de todo tenant.
+# [engine.pooling]
+# max_instances = 16
+# max_memory_mib = 256
 
 # Raíz en el host de cada volumen. El directorio de un tenant es <raíz>/tenant-<hex del id>.
 [engine.volumes]

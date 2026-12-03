@@ -10,9 +10,11 @@ use axum::routing::get;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use sandbox_application::ports::{ToolGateway, ToolGatewayError, ToolInvocation, ToolReply};
-use sandbox_application::{DescribePolicy, RunInSandbox, UploadModule};
+use sandbox_application::{DescribePolicy, RunDependencies, RunInSandbox, UploadModule};
+use sandbox_infrastructure::telemetry::{MeteredJournal, PrometheusHandle};
 use sandbox_infrastructure::{
-    FsModuleRepository, JsonlJournal, McpGatewayTools, SandboxConfig, UuidIds, WasmtimeEngine,
+    FsModuleRepository, JsonlJournal, McpGatewayTools, SandboxConfig, SemaphoreAdmission, UuidIds,
+    WasmtimeEngine,
 };
 
 use crate::auth::{ServiceTokens, require_service_token};
@@ -59,7 +61,10 @@ pub async fn services(config: &SandboxConfig) -> Result<Services, BootstrapError
     let engine = Arc::new(
         WasmtimeEngine::new(config.engine.clone()).map_err(|e| BootstrapError::Engine(e.to_string()))?,
     );
-    let journal = Arc::new(JsonlJournal::open(&config.journal_path, config.journal_fsync).await?);
+    // Las métricas de negocio se derivan de lo que se audita (ADR 0010).
+    let journal = Arc::new(MeteredJournal::new(
+        JsonlJournal::open(&config.journal_path, config.journal_fsync).await?,
+    ));
     let tools: Arc<dyn ToolGateway> = match &config.gateway {
         Some(settings) => Arc::new(
             McpGatewayTools::new(settings.clone()).map_err(|e| BootstrapError::Gateway(e.to_string()))?,
@@ -74,14 +79,15 @@ pub async fn services(config: &SandboxConfig) -> Result<Services, BootstrapError
             journal.clone(),
             config.max_module_bytes,
         ),
-        run: RunInSandbox::new(
-            policies.clone(),
+        run: RunInSandbox::new(RunDependencies {
+            policies: policies.clone(),
             modules,
             engine,
             journal,
-            Arc::new(UuidIds),
+            ids: Arc::new(UuidIds),
             tools,
-        ),
+            admission: Arc::new(SemaphoreAdmission::new(config.admission.clone())),
+        }),
         describe: DescribePolicy::new(policies),
     })
 }
@@ -116,4 +122,9 @@ pub fn router(services: Services, tokens: ServiceTokens, http: &HttpSettings) ->
     Router::new()
         .merge(protected)
         .route("/healthz", get(|| async { "ok" }))
+}
+
+/// `/metrics` en formato Prometheus, para servirse en una dirección aparte (`server.metrics_listen`).
+pub fn metrics_router(handle: PrometheusHandle) -> Router {
+    Router::new().route("/metrics", get(move || std::future::ready(handle.render())))
 }

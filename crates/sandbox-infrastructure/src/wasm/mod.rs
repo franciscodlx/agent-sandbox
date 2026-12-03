@@ -1,5 +1,6 @@
 //! Motor de ejecución sobre Wasmtime + WASI preview 1.
 
+mod cache;
 mod clock;
 mod disk_quota;
 mod engine;
@@ -11,5 +12,5 @@ mod state;
 mod ticker;
 mod tools;
 
-pub use engine::{EngineSettings, WasmtimeEngine};
+pub use engine::{EngineSettings, PoolingSettings, WasmtimeEngine};
 pub use filesystem::VolumeSettings;

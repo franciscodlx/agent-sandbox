@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sandbox_application::ports::{
-    EngineError, ExecutionJournal, IdGenerator, Job, JournalEntry, ModuleBytes, ModuleRejected,
-    ModuleRepository, PolicyRepository, PortError, ToolGateway, ToolGatewayError, ToolInvocation, ToolReply,
-    WasmEngine,
+    AdmissionControl, AdmissionPermit, EngineError, ExecutionJournal, IdGenerator, Job, JournalEntry,
+    ModuleBytes, ModuleRejected, ModuleRepository, Overloaded, PolicyRepository, PortError, ToolGateway,
+    ToolGatewayError, ToolInvocation, ToolReply, WasmEngine,
 };
 use sandbox_application::tools::ToolResponse;
-use sandbox_application::{RunInSandbox, UploadModule};
+use sandbox_application::{RunDependencies, RunInSandbox, UploadModule};
 use sandbox_domain::{
     Artifacts, CapabilityRequest, CapturedOutput, ExecutionId, ExecutionOutcome, ExecutionRequest, FileSet,
     LimitPolicy, LimitRequest, ModuleDigest, Principal, ResourceLimits, ResourceUsage, SandboxPolicy,
@@ -219,6 +219,45 @@ impl ToolGateway for FakeGateway {
     }
 }
 
+/// Admisión con un cupo: cuenta las ejecuciones en curso y rechaza por encima de `max`.
+pub struct CountingAdmission {
+    pub max: usize,
+    pub in_flight: Arc<AtomicUsize>,
+    /// Máximo de ejecuciones simultáneas observado.
+    pub peak: Arc<AtomicUsize>,
+}
+
+impl CountingAdmission {
+    pub fn new(max: usize) -> Self {
+        Self {
+            max,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            peak: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+struct Release(Arc<AtomicUsize>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl AdmissionControl for CountingAdmission {
+    async fn admit(&self, _tenant: &TenantId) -> Result<AdmissionPermit, Overloaded> {
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        if now > self.max {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return Err(Overloaded::Tenant { max: self.max });
+        }
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        Ok(AdmissionPermit::new(Release(self.in_flight.clone())))
+    }
+}
+
 #[derive(Default)]
 pub struct SequentialIds(AtomicUsize);
 
@@ -236,6 +275,7 @@ pub struct World {
     pub engine: Arc<ScriptedEngine>,
     pub journal: Arc<RecordingJournal>,
     pub gateway: Arc<FakeGateway>,
+    pub admission: Arc<CountingAdmission>,
 }
 
 impl World {
@@ -246,18 +286,26 @@ impl World {
             engine: Arc::new(engine),
             journal: Arc::new(journal),
             gateway: Arc::new(FakeGateway::default()),
+            admission: Arc::new(CountingAdmission::new(usize::MAX)),
         }
     }
 
+    #[must_use]
+    pub fn with_admission(mut self, admission: CountingAdmission) -> Self {
+        self.admission = Arc::new(admission);
+        self
+    }
+
     pub fn runner(&self) -> RunInSandbox {
-        RunInSandbox::new(
-            self.policies.clone(),
-            self.modules.clone(),
-            self.engine.clone(),
-            self.journal.clone(),
-            Arc::new(SequentialIds::default()),
-            self.gateway.clone(),
-        )
+        RunInSandbox::new(RunDependencies {
+            policies: self.policies.clone(),
+            modules: self.modules.clone(),
+            engine: self.engine.clone(),
+            journal: self.journal.clone(),
+            ids: Arc::new(SequentialIds::default()),
+            tools: self.gateway.clone(),
+            admission: self.admission.clone(),
+        })
     }
 
     pub fn uploader(&self, max_module_bytes: usize) -> UploadModule {
@@ -281,6 +329,7 @@ impl World {
                 JournalEntry::Denied { .. } => "denied",
                 JournalEntry::Started { .. } => "started",
                 JournalEntry::Finished { .. } => "finished",
+                JournalEntry::Throttled { .. } => "throttled",
                 JournalEntry::ToolRequested { granted: true, .. } => "tool_requested",
                 JournalEntry::ToolRequested { granted: false, .. } => "tool_denied",
                 JournalEntry::ToolCompleted { .. } => "tool_completed",

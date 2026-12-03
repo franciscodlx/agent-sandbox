@@ -47,7 +47,7 @@ hashes. El sandbox se registra en él como un **upstream** MCP más. Hay que dec
 4. **Errores**: los fallos de negocio son resultados `isError` con `{code, message, details}`.
    - Códigos estables: `identity_required`, `no_policy`, `policy_denied`, `invalid_input`,
      `module_not_found`, `module_rejected`, `unsupported_import`, `capability_unavailable`,
-     `module_too_large`, `internal`.
+     `module_too_large`, `overloaded` (reintentable, ADR 0010), `internal`.
    - Agotar un límite **no** es error: es un `run` exitoso con `termination`.
    - Los errores internos no exponen detalles al agente: van al log del operador.
 5. **Entradas estrictas**: `deny_unknown_fields` en la entrada de las herramientas (pedir

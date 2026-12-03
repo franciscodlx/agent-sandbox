@@ -18,8 +18,8 @@ use sandbox_domain::{
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::adapters::{GatewaySettings, Secret, ServiceClient};
-use crate::wasm::{EngineSettings, VolumeSettings};
+use crate::adapters::{AdmissionSettings, GatewaySettings, Secret, ServiceClient};
+use crate::wasm::{EngineSettings, PoolingSettings, VolumeSettings};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -52,6 +52,8 @@ struct FileConfig {
     storage: StorageSection,
     #[serde(default)]
     engine: EngineSection,
+    #[serde(default)]
+    admission: AdmissionSection,
     /// Salida a las herramientas del MCP Gateway (ADR 0009). Sin esta sección, ningún tenant
     /// puede tener herramientas permitidas.
     gateway: Option<GatewaySection>,
@@ -93,6 +95,38 @@ struct ServerSection {
     /// También por la variable de entorno [`TOKEN_HASHES_ENV`] (se suman).
     #[serde(default)]
     service_token_sha256: Vec<String>,
+    /// Dirección de `/metrics` (Prometheus), separada de `/mcp`: las métricas no requieren la
+    /// credencial y no deben publicarse junto al endpoint de los agentes. Sin valor, no se sirven.
+    metrics_listen: Option<String>,
+}
+
+/// Ejecuciones simultáneas (ADR 0010).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionSection {
+    #[serde(default = "default_max_concurrent")]
+    max_concurrent: usize,
+    #[serde(default = "default_per_tenant")]
+    max_concurrent_per_tenant: usize,
+    #[serde(default = "default_queue_timeout_ms")]
+    queue_timeout_ms: u64,
+}
+
+impl Default for AdmissionSection {
+    fn default() -> Self {
+        Self {
+            max_concurrent: default_max_concurrent(),
+            max_concurrent_per_tenant: default_per_tenant(),
+            queue_timeout_ms: default_queue_timeout_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolingSection {
+    max_instances: u32,
+    max_memory_mib: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,6 +157,8 @@ struct EngineSection {
     epoch_tick_ms: Option<u64>,
     disk_poll_ms: Option<u64>,
     max_entries: Option<usize>,
+    module_cache_entries: Option<usize>,
+    pooling: Option<PoolingSection>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,6 +171,8 @@ struct TenantSection {
     #[serde(default)]
     input: Option<InputSection>,
     gateway_client: Option<GatewayClientSection>,
+    /// Ejecuciones simultáneas de este tenant (por defecto `admission.max_concurrent_per_tenant`).
+    max_concurrent: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,6 +258,15 @@ fn default_data_dir() -> PathBuf {
 fn default_true() -> bool {
     true
 }
+fn default_max_concurrent() -> usize {
+    16
+}
+fn default_per_tenant() -> usize {
+    8
+}
+fn default_queue_timeout_ms() -> u64 {
+    2_000
+}
 fn default_tool_calls() -> u64 {
     8
 }
@@ -272,6 +319,9 @@ pub struct SandboxConfig {
     pub policies: StaticPolicies,
     /// `None` si no hay `[gateway]`: entonces ningún tenant tiene herramientas.
     pub gateway: Option<GatewaySettings>,
+    pub admission: AdmissionSettings,
+    /// Dónde servir `/metrics`; `None` = no se sirven.
+    pub metrics_listen: Option<SocketAddr>,
 }
 
 impl SandboxConfig {
@@ -325,64 +375,27 @@ impl SandboxConfig {
             .listen
             .parse()
             .map_err(|_| invalid(format!("server.listen inválido: {:?}", file.server.listen)))?;
-        let token_hashes: Vec<&String> = file
-            .server
-            .service_token_sha256
-            .iter()
-            .chain(extra_token_hashes)
-            .collect();
-        if token_hashes.is_empty() {
-            return Err(invalid(
-                "no hay credenciales de servicio (server.service_token_sha256 o SANDBOX_SERVICE_TOKEN_SHA256): el sandbox no acepta llamadas anónimas",
-            ));
-        }
-        let service_token_hashes = token_hashes
-            .into_iter()
-            .map(|h| {
-                parse_sha256(h).ok_or_else(|| invalid(format!("hash de credencial inválido: {h:?} (64 hex)")))
-            })
-            .collect::<Result<_, _>>()?;
+        let service_token_hashes = token_hashes(&file.server.service_token_sha256, extra_token_hashes)?;
 
-        let mut roots = BTreeMap::new();
-        for (name, root) in &file.engine.volumes {
-            roots.insert(parse_volume(name)?, resolve(root));
-        }
         let data_dir = resolve(&file.storage.data_dir);
-        let defaults = VolumeSettings::default();
-        let engine = EngineSettings {
-            epoch_tick: file
-                .engine
-                .epoch_tick_ms
-                .map_or(EngineSettings::default().epoch_tick, Duration::from_millis),
-            volumes: VolumeSettings {
-                workspace_root: file
-                    .engine
-                    .workspace_root
-                    .as_deref()
-                    .map_or_else(|| data_dir.join("workspaces"), resolve),
-                disk_poll: file
-                    .engine
-                    .disk_poll_ms
-                    .map_or(defaults.disk_poll, Duration::from_millis),
-                max_entries: file.engine.max_entries.unwrap_or(defaults.max_entries),
-                roots,
-            },
-            ..EngineSettings::default()
-        };
+        let engine = engine_settings(&file.engine, &data_dir, &resolve)?;
+        let metrics_listen = file
+            .server
+            .metrics_listen
+            .as_deref()
+            .map(|raw| {
+                raw.parse()
+                    .map_err(|_| invalid(format!("server.metrics_listen inválido: {raw:?}")))
+            })
+            .transpose()?;
 
-        let mut by_tenant = BTreeMap::new();
-        let mut clients = BTreeMap::new();
-        for tenant in &file.tenants {
-            let id = TenantId::parse(&tenant.id).map_err(|e| invalid(e.to_string()))?;
-            let in_tenant = |e: String| invalid(format!("tenant '{}': {e}", tenant.id));
-            let policy = tenant_policy(tenant, &engine.volumes).map_err(in_tenant)?;
-            if let Some(client) = service_client(tenant, file.gateway.is_some(), env).map_err(in_tenant)? {
-                clients.insert(id.clone(), client);
-            }
-            if by_tenant.insert(id, policy).is_some() {
-                return Err(invalid(format!("tenant '{}' duplicado", tenant.id)));
-            }
-        }
+        let Tenants {
+            policies: by_tenant,
+            clients,
+            per_tenant,
+        } = tenants(&file, &engine.volumes, env)?;
+        let admission = admission_settings(&file.admission, per_tenant)?;
+        check_pooling(&engine, &admission, &by_tenant)?;
         let gateway = file
             .gateway
             .as_ref()
@@ -400,8 +413,146 @@ impl SandboxConfig {
             engine,
             policies: StaticPolicies(Arc::new(by_tenant)),
             gateway,
+            admission,
+            metrics_listen,
         })
     }
+}
+
+fn token_hashes(in_file: &[String], extra: &[String]) -> Result<Vec<[u8; 32]>, ConfigError> {
+    let hashes: Vec<&String> = in_file.iter().chain(extra).collect();
+    if hashes.is_empty() {
+        return Err(invalid(
+            "no hay credenciales de servicio (server.service_token_sha256 o SANDBOX_SERVICE_TOKEN_SHA256): el sandbox no acepta llamadas anónimas",
+        ));
+    }
+    hashes
+        .into_iter()
+        .map(|h| {
+            parse_sha256(h).ok_or_else(|| invalid(format!("hash de credencial inválido: {h:?} (64 hex)")))
+        })
+        .collect()
+}
+
+fn engine_settings(
+    section: &EngineSection,
+    data_dir: &Path,
+    resolve: &dyn Fn(&Path) -> PathBuf,
+) -> Result<EngineSettings, ConfigError> {
+    let mut roots = BTreeMap::new();
+    for (name, root) in &section.volumes {
+        roots.insert(parse_volume(name)?, resolve(root));
+    }
+    let defaults = EngineSettings::default();
+    let volume_defaults = VolumeSettings::default();
+    Ok(EngineSettings {
+        epoch_tick: section
+            .epoch_tick_ms
+            .map_or(defaults.epoch_tick, Duration::from_millis),
+        volumes: VolumeSettings {
+            workspace_root: section
+                .workspace_root
+                .as_deref()
+                .map_or_else(|| data_dir.join("workspaces"), resolve),
+            disk_poll: section
+                .disk_poll_ms
+                .map_or(volume_defaults.disk_poll, Duration::from_millis),
+            max_entries: section.max_entries.unwrap_or(volume_defaults.max_entries),
+            roots,
+        },
+        module_cache_entries: section
+            .module_cache_entries
+            .unwrap_or(defaults.module_cache_entries),
+        pooling: section.pooling.as_ref().map(|pool| PoolingSettings {
+            max_instances: pool.max_instances,
+            max_memory_bytes: pool.max_memory_mib.saturating_mul(1 << 20),
+        }),
+        ..defaults
+    })
+}
+
+/// Lo que se deriva de las secciones `[[tenants]]`.
+struct Tenants {
+    policies: BTreeMap<TenantId, SandboxPolicy>,
+    clients: BTreeMap<TenantId, ServiceClient>,
+    per_tenant: BTreeMap<TenantId, usize>,
+}
+
+fn tenants(file: &FileConfig, volumes: &VolumeSettings, env: &ConfigEnv<'_>) -> Result<Tenants, ConfigError> {
+    let mut out = Tenants {
+        policies: BTreeMap::new(),
+        clients: BTreeMap::new(),
+        per_tenant: BTreeMap::new(),
+    };
+    for tenant in &file.tenants {
+        let id = TenantId::parse(&tenant.id).map_err(|e| invalid(e.to_string()))?;
+        let in_tenant = |e: String| invalid(format!("tenant '{}': {e}", tenant.id));
+        let policy = tenant_policy(tenant, volumes).map_err(in_tenant)?;
+        if let Some(client) = service_client(tenant, file.gateway.is_some(), env).map_err(in_tenant)? {
+            out.clients.insert(id.clone(), client);
+        }
+        if let Some(max) = tenant.max_concurrent {
+            if max == 0 {
+                return Err(in_tenant("max_concurrent debe ser mayor que 0".into()));
+            }
+            out.per_tenant.insert(id.clone(), max);
+        }
+        if out.policies.insert(id, policy).is_some() {
+            return Err(invalid(format!("tenant '{}' duplicado", tenant.id)));
+        }
+    }
+    Ok(out)
+}
+
+fn admission_settings(
+    section: &AdmissionSection,
+    per_tenant: BTreeMap<TenantId, usize>,
+) -> Result<AdmissionSettings, ConfigError> {
+    if section.max_concurrent == 0 || section.max_concurrent_per_tenant == 0 {
+        return Err(invalid(
+            "admission.max_concurrent y admission.max_concurrent_per_tenant deben ser mayores que 0",
+        ));
+    }
+    Ok(AdmissionSettings {
+        max_concurrent: section.max_concurrent,
+        queue_timeout: Duration::from_millis(section.queue_timeout_ms),
+        default_per_tenant: section.max_concurrent_per_tenant,
+        per_tenant,
+    })
+}
+
+/// Con pool, cada ejecución admitida debe caber en una ranura: si no, fallaría al instanciar
+/// (o al crecer la memoria) en lugar de rechazarse de forma explícita.
+fn check_pooling(
+    engine: &EngineSettings,
+    admission: &AdmissionSettings,
+    policies: &BTreeMap<TenantId, SandboxPolicy>,
+) -> Result<(), ConfigError> {
+    let Some(pool) = engine.pooling else {
+        return Ok(());
+    };
+    if pool.max_instances == 0 || pool.max_memory_bytes == 0 {
+        return Err(invalid(
+            "engine.pooling: max_instances y max_memory_mib deben ser mayores que 0",
+        ));
+    }
+    if admission.max_concurrent > pool.max_instances as usize {
+        return Err(invalid(format!(
+            "admission.max_concurrent ({}) supera engine.pooling.max_instances ({})",
+            admission.max_concurrent, pool.max_instances
+        )));
+    }
+    for (tenant, policy) in policies {
+        let ceiling = policy.limits().ceiling().memory_bytes;
+        if ceiling > pool.max_memory_bytes {
+            return Err(invalid(format!(
+                "tenant '{tenant}': su techo de memoria ({} MiB) supera engine.pooling.max_memory_mib ({} MiB)",
+                ceiling >> 20,
+                pool.max_memory_bytes >> 20
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn gateway_settings(
@@ -680,5 +831,32 @@ gateway_client = { client_id = "svc-sandbox-acme", client_secret_env = "ACME_SEC
         let policy = loaded.policies.0[&TenantId::parse("acme").unwrap()].clone();
         assert_eq!(policy.limits().defaults().tool_calls, 8);
         assert!(loaded.gateway.is_none());
+    }
+
+    #[test]
+    fn admission_and_pooling_are_checked_together() {
+        let base = config(ACME);
+        let loaded = SandboxConfig::parse(&base, Path::new(".")).unwrap();
+        assert_eq!(loaded.admission.max_concurrent, 16);
+        assert!(loaded.engine.pooling.is_none());
+
+        let pooled = format!("[engine.pooling]\nmax_instances = 16\nmax_memory_mib = 128\n{base}");
+        let loaded = SandboxConfig::parse(&pooled, Path::new(".")).unwrap();
+        assert_eq!(loaded.engine.pooling.unwrap().max_memory_bytes, 128 << 20);
+
+        let small_slots = pooled.replace("max_memory_mib = 128", "max_memory_mib = 64");
+        let error = SandboxConfig::parse(&small_slots, Path::new(".")).unwrap_err();
+        assert!(error.to_string().contains("techo de memoria"), "{error}");
+
+        let too_many = format!("[admission]\nmax_concurrent = 32\n{pooled}");
+        let error = SandboxConfig::parse(&too_many, Path::new(".")).unwrap_err();
+        assert!(error.to_string().contains("max_instances"), "{error}");
+    }
+
+    #[test]
+    fn per_tenant_concurrency_overrides_the_default() {
+        let text = config(&format!("{ACME}max_concurrent = 2\n"));
+        let loaded = SandboxConfig::parse(&text, Path::new(".")).unwrap();
+        assert_eq!(loaded.admission.per_tenant[&TenantId::parse("acme").unwrap()], 2);
     }
 }

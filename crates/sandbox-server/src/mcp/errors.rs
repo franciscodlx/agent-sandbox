@@ -68,6 +68,13 @@ impl From<RunError> for ToolFailure {
                 )
             },
             RunError::ModuleNotFound(_) => Self::new("module_not_found", error.to_string()),
+            RunError::Overloaded(reason) => Self {
+                details: vec![reason.to_string()],
+                ..Self::new(
+                    "overloaded",
+                    "el sandbox está ocupado; la petición es válida, reintenta en unos segundos",
+                )
+            },
             RunError::Engine(engine) => engine.into(),
             RunError::Port(port) => Self::internal(&port),
         }
@@ -107,7 +114,7 @@ impl From<DescribeError> for ToolFailure {
 
 #[cfg(test)]
 mod tests {
-    use sandbox_application::ports::PortError;
+    use sandbox_application::ports::{Overloaded, PortError};
     use sandbox_domain::PolicyViolation;
 
     use super::*;
@@ -133,5 +140,13 @@ mod tests {
         let body = failure.into_result().structured_content.unwrap();
         assert_eq!(body["error"]["code"], "internal");
         assert!(!body.to_string().contains("/var/lib"));
+    }
+
+    #[test]
+    fn overload_is_a_retryable_code_that_names_the_limit() {
+        let failure: ToolFailure = RunError::Overloaded(Overloaded::Tenant { max: 2 }).into();
+        let body = failure.into_result().structured_content.unwrap();
+        assert_eq!(body["error"]["code"], "overloaded");
+        assert!(body["error"]["details"][0].as_str().unwrap().contains('2'));
     }
 }
