@@ -12,10 +12,17 @@ sandbox-domain.workspace = true
 sandbox-application.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
+hex.workspace = true
 rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
 wasm-encoder.workspace = true
 wasmparser.workspace = true
 wasmtime.workspace = true

@@ -10,7 +10,7 @@ scripts/cargo.sh build -q -p sandbox-infrastructure --example run
 # El operador prepara el volumen 'poemas' del tenant 'local' (directorio tenant-<hex del id>).
 ROOT=.demo/volumes
 rm -rf .demo && mkdir -p "$ROOT/poemas/tenant-6c6f63616c" .demo/artefactos
-cp examples/data/poemas/*.txt "$ROOT/poemas/tenant-6c6f63616c/"
+cp examples/data/volumes/poemas/tenant-61636d65/*.txt "$ROOT/poemas/tenant-6c6f63616c/"
 VOLUMES=(--volume-root "poemas=$ROOT/poemas")
 
 run() {

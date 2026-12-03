@@ -1,0 +1,161 @@
+//! Adaptador de entrada MCP: tres herramientas sobre los casos de uso.
+//!
+//! - `describe_policy`: qué puede pedir el tenant (para no adivinar).
+//! - `upload_module`: sube un binario WASI y devuelve su digest.
+//! - `run`: ejecuta un módulo con capacidades y límites.
+//!
+//! Los nombres no llevan prefijo: el MCP Gateway los califica con el namespace del upstream
+//! (p. ej. `sandbox.run`).
+
+pub mod dto;
+pub mod errors;
+pub mod identity;
+
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, RequestMetaObject};
+use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
+use sandbox_application::ports::ModuleBytes;
+use sandbox_application::{DescribePolicy, RunInSandbox, UploadModule};
+use serde::Serialize;
+
+use self::dto::{PolicyOutput, RunInput, RunOutput, UploadInput, UploadOutput};
+use self::errors::ToolFailure;
+use self::identity::principal_from;
+
+/// Casos de uso que las herramientas exponen.
+#[derive(Debug, Clone)]
+pub struct Services {
+    pub upload: UploadModule,
+    pub run: RunInSandbox,
+    pub describe: DescribePolicy,
+}
+
+#[derive(Debug, Clone)]
+pub struct SandboxTools {
+    services: Arc<Services>,
+}
+
+type ToolResult = Result<CallToolResult, ErrorData>;
+
+fn respond<T: Serialize>(outcome: Result<T, ToolFailure>) -> CallToolResult {
+    match outcome.and_then(|output| {
+        serde_json::to_value(output).map_err(|e| ToolFailure::invalid_input(vec![e.to_string()]))
+    }) {
+        Ok(value) => CallToolResult::structured(value),
+        Err(failure) => failure.into_result(),
+    }
+}
+
+#[tool_router]
+impl SandboxTools {
+    pub fn new(services: Services) -> Self {
+        Self {
+            services: Arc::new(services),
+        }
+    }
+
+    #[tool(
+        name = "describe_policy",
+        description = "Muestra qué puede pedir tu tenant en `run`: límites por defecto y máximos, volúmenes y su acceso, si hay espacio de trabajo, variables de entorno permitidas, reloj y aleatoriedad reales. Consúltala antes de pedir capacidades.",
+        annotations(
+            title = "Política del sandbox",
+            read_only_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn describe_policy(&self, meta: RequestMetaObject) -> ToolResult {
+        let outcome = async {
+            let principal = principal_from(&meta)?;
+            let policy = self.services.describe.describe(&principal).await?;
+            Ok::<_, ToolFailure>(PolicyOutput::new(&principal, &policy))
+        };
+        Ok(respond(outcome.await))
+    }
+
+    #[tool(
+        name = "upload_module",
+        description = "Sube un módulo WebAssembly (WASI preview 1, con `_start`; p. ej. Rust `--target wasm32-wasip1`) en base64. Devuelve su digest `sha256:…` para `run`. Subir el mismo binario dos veces devuelve el mismo digest.",
+        annotations(
+            title = "Subir módulo Wasm",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn upload_module(
+        &self,
+        meta: RequestMetaObject,
+        Parameters(input): Parameters<UploadInput>,
+    ) -> ToolResult {
+        let outcome = async {
+            let principal = principal_from(&meta)?;
+            let bytes = BASE64
+                .decode(input.wasm_base64.trim())
+                .map_err(|e| ToolFailure::invalid_input(vec![format!("wasm_base64: {e}")]))?;
+            let size = bytes.len();
+            let digest = self
+                .services
+                .upload
+                .upload(&principal, ModuleBytes::from(bytes))
+                .await?;
+            tracing::info!(tenant = %principal.tenant, module = %digest, bytes = size, "módulo subido");
+            Ok(UploadOutput {
+                module: digest.to_string(),
+                bytes: size,
+            })
+        };
+        Ok(respond(outcome.await.inspect_err(|f: &ToolFailure| {
+            tracing::info!(code = f.code(), "subida rechazada");
+        })))
+    }
+
+    #[tool(
+        name = "run",
+        description = "Ejecuta un módulo subido en un sandbox aislado (sin red). Todo se niega por defecto: pide solo las capacidades que necesitas (espacio de trabajo con archivos de entrada, volúmenes, env, reloj/azar reales) dentro de tu política. Agotar un límite o un trap NO es un error: llega en `termination`. Los archivos nuevos del espacio de trabajo vuelven en `artifacts`.",
+        annotations(
+            title = "Ejecutar en el sandbox",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn run(&self, meta: RequestMetaObject, Parameters(input): Parameters<RunInput>) -> ToolResult {
+        let outcome = async {
+            let principal = principal_from(&meta)?;
+            let request = input
+                .into_request(principal.clone())
+                .map_err(ToolFailure::invalid_input)?;
+            let report = self.services.run.run(request).await?;
+            tracing::info!(
+                tenant = %principal.tenant,
+                execution_id = %report.id,
+                termination = %report.outcome.termination,
+                fuel = report.outcome.usage.fuel_consumed,
+                "ejecución terminada"
+            );
+            Ok::<_, ToolFailure>(RunOutput::new(
+                report.id.to_string(),
+                report.authorization.limits(),
+                report.outcome,
+            ))
+        };
+        Ok(respond(outcome.await.inspect_err(|f: &ToolFailure| {
+            tracing::info!(code = f.code(), "ejecución rechazada");
+        })))
+    }
+}
+
+// El macro genera métodos `async` triviales (`get_info`, `list_tools`).
+#[allow(clippy::unused_async_trait_impl)]
+#[tool_handler(
+    name = "agent-sandbox",
+    instructions = "Sandbox para ejecutar código generado por agentes como WebAssembly aislado. Flujo: `describe_policy` → `upload_module` (base64) → `run` con el digest. Sin red; capacidades explícitas; límites de CPU, memoria, tiempo, salida y disco."
+)]
+impl ServerHandler for SandboxTools {}

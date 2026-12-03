@@ -2,9 +2,11 @@
 //!
 //! Depende solo del dominio y de `async-trait`: nada de Wasmtime, HTTP ni disco (ADR 0001).
 
+mod describe_policy;
 pub mod ports;
 mod run_in_sandbox;
 mod upload_module;
 
+pub use describe_policy::{DescribeError, DescribePolicy};
 pub use run_in_sandbox::{ExecutionReport, RunError, RunInSandbox};
 pub use upload_module::{UploadError, UploadModule};

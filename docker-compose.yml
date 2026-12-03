@@ -1,0 +1,23 @@
+# Sandbox en modo producción local. La iteración 5 añade el MCP Gateway delante.
+services:
+  agent-sandbox:
+    build: .
+    image: agent-sandbox:dev
+    ports:
+      - "7700:7700"
+    volumes:
+      - ./config/sandbox.docker.toml:/etc/agent-sandbox/sandbox.toml:ro
+      - ./examples/data/volumes:/srv/volumes:ro
+      - sandbox-data:/var/lib/agent-sandbox
+    # Defensa en profundidad: aunque la frontera es Wasm (ADR 0002), el proceso no puede
+    # escribir fuera de su volumen ni ganar privilegios.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  sandbox-data:

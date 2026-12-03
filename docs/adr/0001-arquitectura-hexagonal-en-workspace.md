@@ -18,8 +18,8 @@ Workspace de Cargo donde el compilador impone la dirección de dependencias:
 |---|---|---|
 | `sandbox-domain` | Identidad, digest de módulos, capacidades, límites, política, resultados. Puro: sin IO, sin async. | `thiserror` |
 | `sandbox-application` | Casos de uso (`UploadModule`, `RunInSandbox`) y **puertos**: motor Wasm, repositorio de módulos, políticas, bitácora, ids. | dominio, `async-trait` |
-| `sandbox-infrastructure` *(iteración 2+)* | Adaptadores: Wasmtime/WASI, almacén en disco, políticas TOML, bitácora, cliente del gateway. | aplicación, dominio |
-| `sandbox-server` *(iteración 4+)* | Servidor MCP (Streamable HTTP) y raíz de composición. Binario `agent-sandbox`. | todos |
+| `sandbox-infrastructure` | Adaptadores: Wasmtime/WASI, almacén en disco, configuración y políticas TOML, bitácora JSONL. | aplicación, dominio |
+| `sandbox-server` | Servidor MCP (Streamable HTTP, rmcp) y raíz de composición. Binario `agent-sandbox`. | todos |
 
 Reglas de construcción:
 - Tipos validados en el borde (`TenantId::parse`, `GuestPath::parse`…): dentro del dominio un

@@ -30,9 +30,12 @@ crates/
 ├── sandbox-application/    casos de uso + puertos
 │   ├── ports.rs            WasmEngine, ModuleRepository, PolicyRepository, ExecutionJournal, IdGenerator
 │   ├── upload_module.rs    tamaño → validación del binario → almacén → auditoría
-│   └── run_in_sandbox.rs   política → módulo → Started → motor → Finished
-└── sandbox-infrastructure/ adaptadores
-    └── wasm/               WasmtimeEngine (implementa WasmEngine, ADR 0005)
+│   ├── run_in_sandbox.rs   política → módulo → Started → motor → Finished
+│   └── describe_policy.rs  qué puede pedir el tenant
+├── sandbox-infrastructure/ adaptadores
+│   ├── config.rs           TOML validado (deny_unknown_fields) → SandboxConfig + StaticPolicies (ADR 0007)
+│   ├── adapters/           FsModuleRepository (sha256, atómico), JsonlJournal (sin contenido), UuidIds
+│   └── wasm/               WasmtimeEngine (implementa WasmEngine, ADR 0005)
         ├── engine.rs       compilar (lista blanca + instrumentación), Store por ejecución, clasificación
         ├── instrument.rs   reescritura del módulo: shims alrededor de escrituras WASI (ADR 0006)
         ├── disk_quota.rs   agent_sandbox::{admit_write, verify_disk, fd_replaced}: cuota antes de escribir
@@ -42,6 +45,26 @@ crates/
         ├── output.rs       stdout/stderr acotados que nunca fallan (BoundedBuffer)
         ├── clock.rs        reloj virtual determinista
         └── ticker.rs       hilo de épocas (base del límite de tiempo real)
+└── sandbox-server/         adaptador de entrada MCP + raíz de composición (ADR 0007)
+    ├── lib.rs              services() y router(): /mcp (rmcp Streamable HTTP, sin sesión) + /healthz
+    ├── auth.rs             credencial de servicio (SHA-256, tiempo constante)
+    ├── mcp/mod.rs          herramientas describe_policy · upload_module · run
+    ├── mcp/identity.rs     Principal desde _meta["io.mcp-gateway/identity"]
+    ├── mcp/dto.rs          contrato del agente ↔ dominio (validación acumulada)
+    ├── mcp/errors.rs       isError con códigos estables
+    └── main.rs             CLI: serve · check-config · token generate|hash
+```
+
+## Una llamada MCP
+
+```
+POST /mcp  Authorization: Bearer <credencial del gateway>
+  ▶ auth: sha256(credencial) ∈ config, si no 401        (la identidad solo es creíble con la credencial)
+  ▶ rmcp: JSON-RPC tools/call (sin sesión)
+  ▶ identity: _meta["io.mcp-gateway/identity"] → Principal  (si falta: identity_required)
+  ▶ dto: RunInput → ExecutionRequest                       (si algo es inválido: invalid_input con todos los errores)
+  ▶ RunInSandbox (abajo)                                   (fallo de negocio: isError + código estable)
+  ▶ RunOutput: termination, stdout/stderr (utf8|base64), artefactos, consumo, límites efectivos
 ```
 
 ## Una ejecución dentro del motor
@@ -78,6 +101,9 @@ WasmtimeEngine::execute(Job)
 | Particionado por tenant | Todos los puertos de datos reciben `TenantId` |
 | Ninguna ejecución sin auditoría de inicio | Orden en `RunInSandbox::run` + test |
 | Valores de env, args y stdin fuera de logs | `Debug` manual en `EnvValue` y `ExecutionRequest` |
+| Nada se ejecuta sin credencial de servicio e identidad | `auth.rs` + `identity.rs` (ADR 0007) |
+| La bitácora no guarda contenido | `JsonlJournal` + test con secretos |
+| Un error de tipeo en la configuración no cambia permisos | `deny_unknown_fields` + test |
 
 ## Decisiones
 
@@ -87,3 +113,4 @@ WasmtimeEngine::execute(Job)
 - [ADR 0004](adr/0004-limites-de-recursos.md) — Memoria, combustible, épocas y salida.
 - [ADR 0005](adr/0005-motor-wasmtime-wasi-p1-async.md) — WASI preview 1, ejecución async, un `Store` por ejecución.
 - [ADR 0006](adr/0006-volumenes-espacio-de-trabajo-y-cuota-de-disco.md) — Volúmenes, espacio de trabajo efímero y cuota de disco instrumentada.
+- [ADR 0007](adr/0007-servidor-mcp-y-confianza-con-el-gateway.md) — Servidor MCP sin sesión, confianza delegada en el gateway, configuración y bitácora.

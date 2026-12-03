@@ -1,0 +1,549 @@
+//! Contrato de las herramientas MCP: lo que el agente envía y recibe.
+//!
+//! Los DTOs son deliberadamente distintos de los tipos del dominio: unidades amigables
+//! (MiB, ms), contenido como texto o base64, y errores de validación acumulados. La traducción
+//! valida todo con los constructores del dominio (`*::parse`).
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use sandbox_domain::{
+    Access, CapabilityRequest, CapturedOutput, EnvName, EnvValue, ExecutionOutcome, ExecutionRequest,
+    FileSet, GuestPath, LimitKind, LimitRequest, ModuleDigest, Mount, Principal, RelativePath,
+    ResourceLimits, SandboxPolicy, Termination, VolumeName,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+// ---------- Entrada ----------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Encoding {
+    /// Texto UTF-8 tal cual.
+    #[default]
+    Utf8,
+    /// Bytes arbitrarios en base64 estándar.
+    Base64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UploadInput {
+    /// Binario WebAssembly (módulo WASI preview 1 con `_start`) en base64.
+    pub wasm_base64: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunInput {
+    /// Digest devuelto por `upload_module` (`sha256:…`).
+    pub module: String,
+    /// Argumentos del programa (sin el nombre: el sandbox antepone `module.wasm`).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Entrada estándar.
+    #[serde(default)]
+    pub stdin: Option<String>,
+    #[serde(default)]
+    pub stdin_encoding: Encoding,
+    /// Archivos iniciales del espacio de trabajo (exige `capabilities.workspace`).
+    #[serde(default)]
+    pub files: Vec<InputFile>,
+    #[serde(default)]
+    pub capabilities: CapabilitiesInput,
+    /// Límites pedidos; lo omitido toma el valor por defecto de la política.
+    #[serde(default)]
+    pub limits: LimitsInput,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InputFile {
+    /// Ruta relativa dentro del espacio de trabajo (p. ej. `src/main.py`).
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub encoding: Encoding,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilitiesInput {
+    /// Ruta del invitado donde montar un espacio de trabajo efímero (p. ej. `/work`).
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub mounts: Vec<MountInput>,
+    /// Variables de entorno (solo nombres permitidos por la política).
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Reloj real. Sin él, el reloj es virtual y reproducible.
+    #[serde(default)]
+    pub wall_clock: bool,
+    /// Aleatoriedad real. Sin ella, es determinista.
+    #[serde(default)]
+    pub random: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MountInput {
+    pub volume: String,
+    /// Ruta absoluta en el invitado (p. ej. `/data`).
+    pub path: String,
+    #[serde(default)]
+    pub access: AccessInput,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessInput {
+    #[default]
+    Ro,
+    Rw,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsInput {
+    pub memory_mib: Option<u64>,
+    pub fuel: Option<u64>,
+    pub wall_ms: Option<u64>,
+    pub output_kib: Option<u64>,
+    pub disk_mib: Option<u64>,
+}
+
+/// Nombre que recibe el invitado como `argv[0]`.
+const PROGRAM_NAME: &str = "module.wasm";
+
+impl RunInput {
+    /// Traduce y valida. Devuelve **todos** los problemas, no solo el primero.
+    pub fn into_request(self, principal: Principal) -> Result<ExecutionRequest, Vec<String>> {
+        let mut errors = Vec::new();
+        let mut check = |result: Result<(), String>| {
+            if let Err(error) = result {
+                errors.push(error);
+            }
+        };
+
+        let module = ModuleDigest::parse(&self.module).map_err(|e| e.to_string());
+        let stdin = match self.stdin {
+            None => Ok(Vec::new()),
+            Some(text) => decode(text, self.stdin_encoding).map_err(|e| format!("stdin: {e}")),
+        };
+
+        let mut files = FileSet::new();
+        for file in self.files {
+            let parsed = RelativePath::parse(&file.path)
+                .map_err(|e| e.to_string())
+                .and_then(|path| {
+                    Ok((
+                        path,
+                        decode(file.content, file.encoding).map_err(|e| format!("{}: {e}", file.path))?,
+                    ))
+                });
+            check(parsed.map(|(path, contents)| {
+                files.insert(path, contents);
+            }));
+        }
+
+        let mut capabilities = CapabilityRequest {
+            wall_clock: self.capabilities.wall_clock,
+            random: self.capabilities.random,
+            ..CapabilityRequest::default()
+        };
+        if let Some(path) = &self.capabilities.workspace {
+            check(
+                GuestPath::parse(path)
+                    .map(|p| capabilities.workspace = Some(p))
+                    .map_err(|e| e.to_string()),
+            );
+        }
+        for mount in &self.capabilities.mounts {
+            let parsed = VolumeName::parse(&mount.volume)
+                .and_then(|volume| Ok((volume, GuestPath::parse(&mount.path)?)))
+                .map_err(|e| e.to_string());
+            check(parsed.map(|(volume, guest)| {
+                let access = match mount.access {
+                    AccessInput::Ro => Access::ReadOnly,
+                    AccessInput::Rw => Access::ReadWrite,
+                };
+                capabilities.mounts.push(Mount {
+                    volume,
+                    guest,
+                    access,
+                });
+            }));
+        }
+        for (name, value) in &self.capabilities.env {
+            let parsed = EnvName::parse(name).and_then(|n| Ok((n.clone(), EnvValue::parse(&n, value)?)));
+            check(
+                parsed
+                    .map(|(n, v)| drop(capabilities.env.insert(n, v)))
+                    .map_err(|e| e.to_string()),
+            );
+        }
+
+        let limits = self.limits.into();
+        let mut args = vec![PROGRAM_NAME.to_owned()];
+        args.extend(self.args);
+
+        let (module, stdin) = match (module, stdin) {
+            (Ok(module), Ok(stdin)) if errors.is_empty() => (module, stdin),
+            (module, stdin) => {
+                errors.extend(module.err());
+                errors.extend(stdin.err());
+                return Err(errors);
+            }
+        };
+        Ok(ExecutionRequest {
+            principal,
+            module,
+            args,
+            stdin,
+            files,
+            capabilities,
+            limits,
+        })
+    }
+}
+
+impl From<LimitsInput> for LimitRequest {
+    fn from(input: LimitsInput) -> Self {
+        LimitRequest {
+            memory_bytes: input.memory_mib.map(|v| v.saturating_mul(1 << 20)),
+            fuel: input.fuel,
+            wall_time: input.wall_ms.map(Duration::from_millis),
+            output_bytes: input.output_kib.map(|v| v.saturating_mul(1 << 10)),
+            disk_bytes: input.disk_mib.map(|v| v.saturating_mul(1 << 20)),
+        }
+    }
+}
+
+pub fn decode(content: String, encoding: Encoding) -> Result<Vec<u8>, String> {
+    match encoding {
+        Encoding::Utf8 => Ok(content.into_bytes()),
+        Encoding::Base64 => BASE64
+            .decode(content)
+            .map_err(|e| format!("base64 inválido: {e}")),
+    }
+}
+
+// ---------- Salida ----------
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UploadOutput {
+    /// Identificador para `run` (`sha256:…`).
+    pub module: String,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RunOutput {
+    pub execution_id: String,
+    /// `true` solo si terminó con código 0.
+    pub succeeded: bool,
+    pub termination: TerminationOutput,
+    pub stdout: StreamOutput,
+    pub stderr: StreamOutput,
+    pub artifacts: Vec<FileOutput>,
+    /// Hubo artefactos que no cupieron en el límite de salida.
+    pub artifacts_truncated: bool,
+    pub usage: UsageOutput,
+    pub limits: LimitsOutput,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TerminationOutput {
+    /// `exited` | `limit_exceeded` | `trapped`.
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+    /// `memory` | `fuel` | `wall_time` | `output` | `disk`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trap: Option<String>,
+    /// Explicación legible.
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StreamOutput {
+    pub content: String,
+    pub encoding: Encoding,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FileOutput {
+    pub path: String,
+    pub content: String,
+    pub encoding: Encoding,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UsageOutput {
+    pub fuel_consumed: u64,
+    /// Si se cortó por tiempo real, el combustible es solo una cota inferior.
+    pub fuel_is_lower_bound: bool,
+    pub peak_memory_bytes: u64,
+    pub wall_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+pub struct LimitsOutput {
+    pub memory_mib: u64,
+    pub fuel: u64,
+    pub wall_ms: u64,
+    pub output_kib: u64,
+    pub disk_mib: u64,
+}
+
+impl From<ResourceLimits> for LimitsOutput {
+    fn from(limits: ResourceLimits) -> Self {
+        LimitsOutput {
+            memory_mib: limits.memory_bytes >> 20,
+            fuel: limits.fuel,
+            wall_ms: limits.get(LimitKind::WallTime),
+            output_kib: limits.output_bytes >> 10,
+            disk_mib: limits.disk_bytes >> 20,
+        }
+    }
+}
+
+fn limit_name(kind: LimitKind) -> &'static str {
+    match kind {
+        LimitKind::Memory => "memory",
+        LimitKind::Fuel => "fuel",
+        LimitKind::WallTime => "wall_time",
+        LimitKind::Output => "output",
+        LimitKind::Disk => "disk",
+    }
+}
+
+impl From<Termination> for TerminationOutput {
+    fn from(termination: Termination) -> Self {
+        let message = termination.to_string();
+        match termination {
+            Termination::Exited { code } => TerminationOutput {
+                kind: "exited",
+                code: Some(code),
+                limit: None,
+                trap: None,
+                message,
+            },
+            Termination::LimitExceeded { kind } => TerminationOutput {
+                kind: "limit_exceeded",
+                code: None,
+                limit: Some(limit_name(kind)),
+                trap: None,
+                message,
+            },
+            Termination::Trapped { trap } => TerminationOutput {
+                kind: "trapped",
+                code: None,
+                limit: None,
+                trap: Some(format!("{trap:?}").to_lowercase()),
+                message,
+            },
+        }
+    }
+}
+
+/// Texto si es UTF-8 válido; si no, base64.
+fn encode(bytes: Vec<u8>) -> (String, Encoding) {
+    match String::from_utf8(bytes) {
+        Ok(text) => (text, Encoding::Utf8),
+        Err(error) => (BASE64.encode(error.into_bytes()), Encoding::Base64),
+    }
+}
+
+impl From<CapturedOutput> for StreamOutput {
+    fn from(output: CapturedOutput) -> Self {
+        let (content, encoding) = encode(output.bytes);
+        StreamOutput {
+            content,
+            encoding,
+            truncated: output.truncated,
+        }
+    }
+}
+
+impl RunOutput {
+    pub fn new(execution_id: String, limits: ResourceLimits, outcome: ExecutionOutcome) -> Self {
+        let succeeded = outcome.succeeded();
+        let artifacts = outcome
+            .artifacts
+            .files
+            .iter()
+            .map(|(path, contents)| {
+                let (content, encoding) = encode(contents.to_vec());
+                FileOutput {
+                    path: path.to_string(),
+                    content,
+                    encoding,
+                    bytes: contents.len(),
+                }
+            })
+            .collect();
+        RunOutput {
+            execution_id,
+            succeeded,
+            termination: outcome.termination.into(),
+            stdout: outcome.stdout.into(),
+            stderr: outcome.stderr.into(),
+            artifacts,
+            artifacts_truncated: outcome.artifacts.truncated,
+            usage: UsageOutput {
+                fuel_consumed: outcome.usage.fuel_consumed,
+                fuel_is_lower_bound: outcome.termination
+                    == (Termination::LimitExceeded {
+                        kind: LimitKind::WallTime,
+                    }),
+                peak_memory_bytes: outcome.usage.peak_memory_bytes,
+                wall_ms: u64::try_from(outcome.usage.wall_time.as_millis()).unwrap_or(u64::MAX),
+            },
+            limits: limits.into(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PolicyOutput {
+    pub tenant: String,
+    pub limits_default: LimitsOutput,
+    pub limits_max: LimitsOutput,
+    /// Volúmenes montables y su acceso máximo (`ro`/`rw`).
+    pub volumes: BTreeMap<String, AccessInput>,
+    pub workspace: bool,
+    pub env: Vec<String>,
+    pub wall_clock: bool,
+    pub random: bool,
+    pub input: InputLimitsOutput,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[allow(clippy::struct_field_names)] // reflejan `InputLimits`
+pub struct InputLimitsOutput {
+    pub max_args: usize,
+    pub max_arg_bytes: usize,
+    pub max_stdin_bytes: usize,
+    pub max_files: usize,
+    pub max_files_bytes: usize,
+}
+
+impl PolicyOutput {
+    pub fn new(principal: &Principal, policy: &SandboxPolicy) -> Self {
+        let input = policy.input_limits();
+        PolicyOutput {
+            tenant: principal.tenant.to_string(),
+            limits_default: policy.limits().defaults().into(),
+            limits_max: policy.limits().ceiling().into(),
+            volumes: policy
+                .volumes()
+                .iter()
+                .map(|(name, access)| {
+                    let access = if *access == Access::ReadWrite {
+                        AccessInput::Rw
+                    } else {
+                        AccessInput::Ro
+                    };
+                    (name.to_string(), access)
+                })
+                .collect(),
+            workspace: policy.workspace_allowed(),
+            env: policy.env_allowed().iter().map(ToString::to_string).collect(),
+            wall_clock: policy.wall_clock_allowed(),
+            random: policy.random_allowed(),
+            input: InputLimitsOutput {
+                max_args: input.max_args,
+                max_arg_bytes: input.max_arg_bytes,
+                max_stdin_bytes: input.max_stdin_bytes,
+                max_files: input.max_files,
+                max_files_bytes: input.max_files_bytes,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sandbox_domain::{Subject, TenantId};
+
+    use super::*;
+
+    fn principal() -> Principal {
+        Principal {
+            tenant: TenantId::parse("acme").unwrap(),
+            subject: Subject::parse("agente").unwrap(),
+        }
+    }
+
+    fn input(json: serde_json::Value) -> RunInput {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn a_complete_request_is_translated_to_the_domain() {
+        let request = input(serde_json::json!({
+            "module": format!("sha256:{}", "a".repeat(64)),
+            "args": ["--top", "3"],
+            "stdin": "aG9sYQ==", "stdin_encoding": "base64",
+            "files": [{ "path": "src/in.txt", "content": "uno" }],
+            "capabilities": { "workspace": "/work", "mounts": [{ "volume": "datasets", "path": "/data" }],
+                              "env": { "LANG": "es_MX" }, "random": true },
+            "limits": { "memory_mib": 32, "wall_ms": 1500 }
+        }))
+        .into_request(principal())
+        .unwrap();
+
+        assert_eq!(request.args, ["module.wasm", "--top", "3"]);
+        assert_eq!(request.stdin, b"hola");
+        assert_eq!(request.files.len(), 1);
+        assert_eq!(
+            request.capabilities.mounts[0].access,
+            Access::ReadOnly,
+            "por defecto ro"
+        );
+        assert_eq!(request.limits.memory_bytes, Some(32 << 20));
+        assert_eq!(request.limits.wall_time, Some(Duration::from_millis(1500)));
+    }
+
+    #[test]
+    fn every_validation_error_is_reported_at_once() {
+        let errors = input(serde_json::json!({
+            "module": "no-es-un-digest",
+            "files": [{ "path": "../fuera", "content": "x" }],
+            "capabilities": { "workspace": "relativa", "env": { "1MAL": "x" } }
+        }))
+        .into_request(principal())
+        .unwrap_err();
+        assert_eq!(errors.len(), 4, "{errors:#?}");
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected_not_ignored() {
+        let parsed: Result<RunInput, _> =
+            serde_json::from_value(serde_json::json!({ "module": "x", "capabilities": { "network": true } }));
+        assert!(
+            parsed.is_err(),
+            "pedir `network` debe fallar, no ignorarse en silencio"
+        );
+    }
+
+    #[test]
+    fn binary_output_is_returned_as_base64() {
+        let stream: StreamOutput = CapturedOutput {
+            bytes: vec![0xff, 0x00],
+            truncated: false,
+        }
+        .into();
+        assert_eq!(stream.encoding, Encoding::Base64);
+        assert_eq!(stream.content, "/wA=");
+    }
+}

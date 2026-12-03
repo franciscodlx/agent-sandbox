@@ -14,6 +14,8 @@ use sandbox_domain::{Access, Artifacts, FileSet, Grant, GuestPath, RelativePath,
 use tempfile::TempDir;
 use wasmtime_wasi::FsPerms;
 
+use crate::paths::tenant_dir_name;
+
 /// Dónde viven los volúmenes en el host. Lo define el operador; el agente solo nombra volúmenes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeSettings {
@@ -156,19 +158,6 @@ impl PreparedFs {
     }
 }
 
-/// Nombre del directorio de un tenant: hex del id. Así dos tenants que solo difieren en
-/// mayúsculas no comparten directorio en sistemas de archivos que no distinguen mayúsculas.
-pub(crate) fn tenant_dir_name(tenant: &TenantId) -> String {
-    use std::fmt::Write as _;
-    tenant
-        .as_str()
-        .bytes()
-        .fold(String::from("tenant-"), |mut name, byte| {
-            let _ = write!(name, "{byte:02x}"); // escribir en un String no falla
-            name
-        })
-}
-
 fn preopen(host: PathBuf, guest: &GuestPath, access: Access) -> Preopen {
     let perms = match access {
         Access::ReadOnly => FsPerms::ReadOnly,
@@ -257,14 +246,6 @@ fn io_error(error: io::Error) -> EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tenant_dirs_are_case_safe_and_cannot_traverse() {
-        let lower = tenant_dir_name(&TenantId::parse("acme").unwrap());
-        let upper = tenant_dir_name(&TenantId::parse("ACME").unwrap());
-        assert_eq!(lower, "tenant-61636d65");
-        assert_ne!(lower.to_lowercase(), upper.to_lowercase());
-    }
 
     #[test]
     fn measure_counts_bytes_and_entries_without_following_links() {

@@ -176,6 +176,31 @@ impl SandboxPolicy {
         self.input
     }
 
+    /// Volúmenes permitidos y su acceso máximo.
+    pub fn volumes(&self) -> &BTreeMap<VolumeName, Access> {
+        &self.volumes
+    }
+
+    pub fn workspace_allowed(&self) -> bool {
+        self.workspace
+    }
+
+    pub fn env_allowed(&self) -> &BTreeSet<EnvName> {
+        &self.env
+    }
+
+    pub fn wall_clock_allowed(&self) -> bool {
+        self.wall_clock
+    }
+
+    pub fn random_allowed(&self) -> bool {
+        self.random
+    }
+
+    pub fn tools_allowed(&self) -> &BTreeSet<ToolName> {
+        &self.tools
+    }
+
     /// Evalúa la petición completa. Concede exactamente lo pedido o nada.
     pub fn authorize(&self, request: &ExecutionRequest) -> Result<Authorization, Vec<PolicyViolation>> {
         let mut violations = Vec::new();

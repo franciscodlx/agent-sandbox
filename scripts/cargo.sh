@@ -8,7 +8,8 @@ if command -v cargo >/dev/null 2>&1 && [[ "${FORCE_DOCKER:-0}" != "1" ]]; then
 fi
 IMAGE=agent-sandbox-dev:1.100-wasi
 docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build -q -t "$IMAGE" -f docker/dev.Dockerfile docker >/dev/null
-exec docker run --rm ${DOCKER_TTY:-} \
+# DOCKER_ARGS permite, p. ej., publicar puertos: DOCKER_ARGS="-p 7700:7700" scripts/cargo.sh run ...
+exec docker run --rm ${DOCKER_TTY:-} ${DOCKER_ARGS:-} \
   -v "$PWD":/work \
   -v agent-sandbox-cargo-registry:/usr/local/cargo/registry \
   -v agent-sandbox-target:/work/target \

@@ -1,0 +1,174 @@
+//! Binario `agent-sandbox`.
+//!
+//! ```text
+//! agent-sandbox serve --config sandbox.toml       servidor MCP (Streamable HTTP)
+//! agent-sandbox check-config --config sandbox.toml valida configuración y políticas
+//! agent-sandbox token generate                     credencial de servicio nueva + su hash
+//! echo -n "$TOKEN" | agent-sandbox token hash       hash SHA-256 para la configuración
+//! ```
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
+use std::io::Read as _;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use sandbox_infrastructure::SandboxConfig;
+use sandbox_server::auth::{ServiceTokens, hash_token};
+use sandbox_server::{MCP_PATH, http_settings, router, services};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "agent-sandbox",
+    version,
+    about = "Sandbox de agentes: WebAssembly aislado detrás de MCP"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Arranca el servidor MCP.
+    Serve {
+        #[arg(long, env = "SANDBOX_CONFIG", default_value = "config/sandbox.toml")]
+        config: PathBuf,
+        /// Sobrescribe `server.listen` (p. ej. `0.0.0.0:7700` dentro de un contenedor).
+        #[arg(long, env = "SANDBOX_LISTEN")]
+        listen: Option<SocketAddr>,
+    },
+    /// Valida la configuración y las políticas sin arrancar.
+    CheckConfig {
+        #[arg(long, env = "SANDBOX_CONFIG", default_value = "config/sandbox.toml")]
+        config: PathBuf,
+    },
+    /// Credenciales de servicio.
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TokenAction {
+    /// Genera una credencial aleatoria y muestra su hash para la configuración.
+    Generate,
+    /// Lee una credencial de stdin y muestra su hash SHA-256.
+    Hash,
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    if std::env::var("LOG_FORMAT").is_ok_and(|format| format == "json") {
+        builder.json().init();
+    } else {
+        builder.init();
+    }
+}
+
+fn load(path: &Path) -> Result<SandboxConfig, String> {
+    SandboxConfig::load(path).map_err(|e| e.to_string())
+}
+
+async fn serve(path: &Path, listen: Option<SocketAddr>) -> Result<(), String> {
+    let mut config = load(path)?;
+    if let Some(listen) = listen {
+        config.listen = listen;
+    }
+    let services = services(&config).await.map_err(|e| e.to_string())?;
+    let app = router(
+        services,
+        ServiceTokens::new(config.service_token_hashes.clone()),
+        &http_settings(&config),
+    );
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .map_err(|e| format!("{}: {e}", config.listen))?;
+    tracing::info!(
+        addr = %config.listen,
+        path = MCP_PATH,
+        tenants = config.policies.tenants().len(),
+        "agent-sandbox escuchando"
+    );
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn shutdown() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            signal.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! { () = ctrl_c => {}, () = terminate => {} }
+    tracing::info!("apagando: se terminan las ejecuciones en curso");
+}
+
+fn generate_token() -> String {
+    // Dos UUID v4 (≈ 244 bits aleatorios del SO) sin guiones.
+    format!(
+        "sbx_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Command::Serve { config, listen } => {
+            init_tracing();
+            serve(&config, listen).await
+        }
+        Command::CheckConfig { config } => load(&config).map(|loaded| {
+            println!(
+                "✓ configuración válida: {} tenant(s), escucha en {}",
+                loaded.policies.tenants().len(),
+                loaded.listen
+            );
+            for tenant in loaded.policies.tenants() {
+                println!("  - {tenant}");
+            }
+        }),
+        Command::Token {
+            action: TokenAction::Generate,
+        } => {
+            let token = generate_token();
+            println!("credencial (dásela al MCP Gateway, no la guardes en git): {token}");
+            println!(
+                "hash para server.service_token_sha256:                     {}",
+                hash_token(&token)
+            );
+            Ok(())
+        }
+        Command::Token {
+            action: TokenAction::Hash,
+        } => {
+            let mut token = String::new();
+            std::io::stdin()
+                .read_to_string(&mut token)
+                .map_err(|e| e.to_string())
+                .map(|_| println!("{}", hash_token(&token)))
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("✗ {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

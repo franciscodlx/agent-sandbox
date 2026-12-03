@@ -1,0 +1,447 @@
+//! Configuración del servidor en TOML y políticas estáticas por tenant (ADR 0007).
+//!
+//! Todo se valida al cargar: un error en la política de un tenant impide arrancar en vez de
+//! descubrirse en producción. `deny_unknown_fields` convierte un error de tipeo
+//! (`wall_clok = true`) en un error explícito en lugar de un permiso ignorado.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use sandbox_application::ports::{PolicyRepository, PortError};
+use sandbox_domain::{
+    Access, EnvName, InputLimits, LimitPolicy, ResourceLimits, SandboxPolicy, TenantId, ToolName, VolumeName,
+};
+use serde::Deserialize;
+use thiserror::Error;
+
+use crate::wasm::{EngineSettings, VolumeSettings};
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("no se pudo leer {path}: {source}")]
+    Read { path: PathBuf, source: std::io::Error },
+    #[error("TOML inválido en {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        source: Box<toml::de::Error>,
+    },
+    #[error("configuración inválida: {0}")]
+    Invalid(String),
+}
+
+fn invalid(message: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid(message.into())
+}
+
+// ---------- Esquema del archivo ----------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    server: ServerSection,
+    #[serde(default)]
+    storage: StorageSection,
+    #[serde(default)]
+    engine: EngineSection,
+    #[serde(default)]
+    tenants: Vec<TenantSection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerSection {
+    #[serde(default = "default_listen")]
+    listen: String,
+    /// Valores aceptados en la cabecera `Host` (protección contra DNS rebinding).
+    #[serde(default = "default_allowed_hosts")]
+    allowed_hosts: Vec<String>,
+    #[serde(default = "default_max_module_kib")]
+    max_module_kib: usize,
+    /// SHA-256 (hex) de cada credencial de servicio aceptada. Nunca la credencial en claro.
+    service_token_sha256: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageSection {
+    #[serde(default = "default_data_dir")]
+    data_dir: PathBuf,
+    #[serde(default = "default_true")]
+    journal_fsync: bool,
+}
+
+impl Default for StorageSection {
+    fn default() -> Self {
+        Self {
+            data_dir: default_data_dir(),
+            journal_fsync: true,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EngineSection {
+    /// Raíz de cada volumen en el host (`nombre = "ruta"`).
+    #[serde(default)]
+    volumes: BTreeMap<String, PathBuf>,
+    workspace_root: Option<PathBuf>,
+    epoch_tick_ms: Option<u64>,
+    disk_poll_ms: Option<u64>,
+    max_entries: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantSection {
+    id: String,
+    limits: LimitsSection,
+    #[serde(default)]
+    capabilities: CapabilitiesSection,
+    #[serde(default)]
+    input: Option<InputSection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsSection {
+    defaults: LimitValues,
+    ceiling: LimitValues,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitValues {
+    memory_mib: u64,
+    fuel: u64,
+    wall_ms: u64,
+    output_kib: u64,
+    disk_mib: u64,
+}
+
+impl From<LimitValues> for ResourceLimits {
+    fn from(v: LimitValues) -> Self {
+        ResourceLimits {
+            memory_bytes: v.memory_mib.saturating_mul(1 << 20),
+            fuel: v.fuel,
+            wall_time: Duration::from_millis(v.wall_ms),
+            output_bytes: v.output_kib.saturating_mul(1 << 10),
+            disk_bytes: v.disk_mib.saturating_mul(1 << 20),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapabilitiesSection {
+    #[serde(default)]
+    workspace: bool,
+    #[serde(default)]
+    wall_clock: bool,
+    #[serde(default)]
+    random: bool,
+    #[serde(default)]
+    env: Vec<String>,
+    #[serde(default)]
+    tools: Vec<String>,
+    /// `volumen = "ro" | "rw"`: acceso máximo.
+    #[serde(default)]
+    volumes: BTreeMap<String, AccessValue>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AccessValue {
+    Ro,
+    Rw,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::struct_field_names)] // claves del TOML, iguales a `InputLimits`
+struct InputSection {
+    max_args: usize,
+    max_arg_bytes: usize,
+    max_stdin_kib: usize,
+    max_files: usize,
+    max_files_kib: usize,
+}
+
+fn default_listen() -> String {
+    "127.0.0.1:7700".into()
+}
+fn default_allowed_hosts() -> Vec<String> {
+    vec!["localhost".into(), "127.0.0.1".into()]
+}
+fn default_max_module_kib() -> usize {
+    8 * 1024
+}
+fn default_data_dir() -> PathBuf {
+    PathBuf::from(".data")
+}
+fn default_true() -> bool {
+    true
+}
+
+// ---------- Configuración validada ----------
+
+/// Configuración lista para la raíz de composición.
+#[derive(Debug, Clone)]
+pub struct SandboxConfig {
+    pub listen: SocketAddr,
+    pub allowed_hosts: Vec<String>,
+    pub max_module_bytes: usize,
+    /// SHA-256 de las credenciales de servicio aceptadas.
+    pub service_token_hashes: Vec<[u8; 32]>,
+    pub modules_dir: PathBuf,
+    pub journal_path: PathBuf,
+    pub journal_fsync: bool,
+    pub engine: EngineSettings,
+    pub policies: StaticPolicies,
+}
+
+impl SandboxConfig {
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_owned(),
+            source,
+        })?;
+        let base = path.parent().unwrap_or(Path::new("."));
+        Self::parse(&text, base).map_err(|error| match error {
+            ConfigError::Parse { source, .. } => ConfigError::Parse {
+                path: path.to_owned(),
+                source,
+            },
+            other => other,
+        })
+    }
+
+    /// Interpreta `text`; las rutas relativas se resuelven contra `base`.
+    pub fn parse(text: &str, base: &Path) -> Result<Self, ConfigError> {
+        let file: FileConfig = toml::from_str(text).map_err(|source| ConfigError::Parse {
+            path: PathBuf::new(),
+            source: Box::new(source),
+        })?;
+        let resolve = |p: &Path| {
+            if p.is_absolute() {
+                p.to_owned()
+            } else {
+                base.join(p)
+            }
+        };
+
+        let listen = file
+            .server
+            .listen
+            .parse()
+            .map_err(|_| invalid(format!("server.listen inválido: {:?}", file.server.listen)))?;
+        if file.server.service_token_sha256.is_empty() {
+            return Err(invalid(
+                "server.service_token_sha256 no puede estar vacío: el sandbox no acepta llamadas anónimas",
+            ));
+        }
+        let service_token_hashes = file
+            .server
+            .service_token_sha256
+            .iter()
+            .map(|h| {
+                parse_sha256(h).ok_or_else(|| invalid(format!("hash de credencial inválido: {h:?} (64 hex)")))
+            })
+            .collect::<Result<_, _>>()?;
+
+        let mut roots = BTreeMap::new();
+        for (name, root) in &file.engine.volumes {
+            roots.insert(parse_volume(name)?, resolve(root));
+        }
+        let data_dir = resolve(&file.storage.data_dir);
+        let defaults = VolumeSettings::default();
+        let engine = EngineSettings {
+            epoch_tick: file
+                .engine
+                .epoch_tick_ms
+                .map_or(EngineSettings::default().epoch_tick, Duration::from_millis),
+            volumes: VolumeSettings {
+                workspace_root: file
+                    .engine
+                    .workspace_root
+                    .as_deref()
+                    .map_or_else(|| data_dir.join("workspaces"), resolve),
+                disk_poll: file
+                    .engine
+                    .disk_poll_ms
+                    .map_or(defaults.disk_poll, Duration::from_millis),
+                max_entries: file.engine.max_entries.unwrap_or(defaults.max_entries),
+                roots,
+            },
+            ..EngineSettings::default()
+        };
+
+        let mut by_tenant = BTreeMap::new();
+        for tenant in &file.tenants {
+            let id = TenantId::parse(&tenant.id).map_err(|e| invalid(e.to_string()))?;
+            let policy = tenant_policy(tenant, &engine.volumes)
+                .map_err(|e| invalid(format!("tenant '{}': {e}", tenant.id)))?;
+            if by_tenant.insert(id, policy).is_some() {
+                return Err(invalid(format!("tenant '{}' duplicado", tenant.id)));
+            }
+        }
+
+        Ok(Self {
+            listen,
+            allowed_hosts: file.server.allowed_hosts,
+            max_module_bytes: file.server.max_module_kib.saturating_mul(1024),
+            service_token_hashes,
+            modules_dir: data_dir.join("modules"),
+            journal_path: data_dir.join("journal.jsonl"),
+            journal_fsync: file.storage.journal_fsync,
+            engine,
+            policies: StaticPolicies(Arc::new(by_tenant)),
+        })
+    }
+}
+
+fn tenant_policy(tenant: &TenantSection, volumes: &VolumeSettings) -> Result<SandboxPolicy, String> {
+    let limits = LimitPolicy::new(tenant.limits.defaults.into(), tenant.limits.ceiling.into())
+        .map_err(|e| e.to_string())?;
+    let caps = &tenant.capabilities;
+    let mut policy = SandboxPolicy::deny_all(limits);
+    if let Some(input) = &tenant.input {
+        policy = policy.with_input_limits(InputLimits {
+            max_args: input.max_args,
+            max_arg_bytes: input.max_arg_bytes,
+            max_stdin_bytes: input.max_stdin_kib.saturating_mul(1024),
+            max_files: input.max_files,
+            max_files_bytes: input.max_files_kib.saturating_mul(1024),
+        });
+    }
+    for (name, access) in &caps.volumes {
+        let volume = parse_volume(name).map_err(|e| e.to_string())?;
+        if !volumes.roots.contains_key(&volume) {
+            return Err(format!("el volumen '{name}' no está en [engine.volumes]"));
+        }
+        let access = match access {
+            AccessValue::Ro => Access::ReadOnly,
+            AccessValue::Rw => Access::ReadWrite,
+        };
+        policy = policy.allow_volume(volume, access);
+    }
+    for name in &caps.env {
+        policy = policy.allow_env(EnvName::parse(name).map_err(|e| e.to_string())?);
+    }
+    for name in &caps.tools {
+        policy = policy.allow_tool(ToolName::parse(name).map_err(|e| e.to_string())?);
+    }
+    if caps.workspace {
+        policy = policy.allow_workspace();
+    }
+    if caps.wall_clock {
+        policy = policy.allow_wall_clock();
+    }
+    if caps.random {
+        policy = policy.allow_random();
+    }
+    Ok(policy)
+}
+
+fn parse_volume(name: &str) -> Result<VolumeName, ConfigError> {
+    VolumeName::parse(name).map_err(|e| invalid(e.to_string()))
+}
+
+fn parse_sha256(hex_text: &str) -> Option<[u8; 32]> {
+    let bytes = hex::decode(hex_text).ok()?;
+    bytes.try_into().ok()
+}
+
+/// Políticas cargadas de la configuración (inmutables mientras el proceso vive).
+#[derive(Debug, Clone, Default)]
+pub struct StaticPolicies(Arc<BTreeMap<TenantId, SandboxPolicy>>);
+
+impl StaticPolicies {
+    pub fn tenants(&self) -> BTreeSet<&TenantId> {
+        self.0.keys().collect()
+    }
+}
+
+#[async_trait]
+impl PolicyRepository for StaticPolicies {
+    async fn policy_for(&self, tenant: &TenantId) -> Result<Option<SandboxPolicy>, PortError> {
+        Ok(self.0.get(tenant).cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HASH: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+    fn config(tenants: &str) -> String {
+        format!(
+            r#"
+[server]
+listen = "0.0.0.0:7700"
+service_token_sha256 = ["{HASH}"]
+
+[engine.volumes]
+datasets = "volumes/datasets"
+
+{tenants}"#
+        )
+    }
+
+    const ACME: &str = r#"
+[[tenants]]
+id = "acme"
+limits.defaults = { memory_mib = 32, fuel = 1000000, wall_ms = 1000, output_kib = 64, disk_mib = 8 }
+limits.ceiling  = { memory_mib = 128, fuel = 9000000, wall_ms = 5000, output_kib = 256, disk_mib = 64 }
+capabilities = { workspace = true, random = true, env = ["LANG"], volumes = { datasets = "ro" } }
+"#;
+
+    #[test]
+    fn a_valid_file_becomes_policies_and_settings() {
+        let loaded = SandboxConfig::parse(&config(ACME), Path::new("/etc/sandbox")).unwrap();
+        assert_eq!(loaded.listen.port(), 7700);
+        assert_eq!(loaded.modules_dir, Path::new("/etc/sandbox/.data/modules"));
+        let root = &loaded.engine.volumes.roots[&VolumeName::parse("datasets").unwrap()];
+        assert_eq!(
+            root,
+            Path::new("/etc/sandbox/volumes/datasets"),
+            "relativo al archivo de configuración"
+        );
+
+        let policy = loaded.policies.0[&TenantId::parse("acme").unwrap()].clone();
+        assert!(policy.workspace_allowed() && policy.random_allowed() && !policy.wall_clock_allowed());
+        assert_eq!(policy.limits().ceiling().memory_bytes, 128 << 20);
+    }
+
+    #[test]
+    fn typos_are_errors_not_silently_ignored_permissions() {
+        let typo = ACME.replace("random = true", "randon = true");
+        let error = SandboxConfig::parse(&config(&typo), Path::new(".")).unwrap_err();
+        assert!(error.to_string().contains("randon"), "{error}");
+    }
+
+    #[test]
+    fn incoherent_configurations_are_rejected() {
+        let unknown_volume = ACME.replace("datasets = \"ro\"", "secrets = \"rw\"");
+        assert!(SandboxConfig::parse(&config(&unknown_volume), Path::new(".")).is_err());
+
+        let duplicated = format!("{ACME}{ACME}");
+        assert!(
+            SandboxConfig::parse(&config(&duplicated), Path::new("."))
+                .unwrap_err()
+                .to_string()
+                .contains("duplicado")
+        );
+
+        let default_above_ceiling = ACME.replace("memory_mib = 32", "memory_mib = 512");
+        assert!(SandboxConfig::parse(&config(&default_above_ceiling), Path::new(".")).is_err());
+
+        let anonymous = config(ACME).replace(&format!("[\"{HASH}\"]"), "[]");
+        assert!(SandboxConfig::parse(&anonymous, Path::new(".")).is_err());
+    }
+}

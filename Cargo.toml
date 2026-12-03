@@ -12,13 +12,30 @@ publish = false
 [workspace.dependencies]
 sandbox-domain = { path = "crates/sandbox-domain" }
 sandbox-application = { path = "crates/sandbox-application" }
+sandbox-infrastructure = { path = "crates/sandbox-infrastructure" }
 
 async-trait = "0.1.92"
+axum = "0.8.9"
+base64 = "0.23.1"
 bytes = "1.11.1"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+hex = "0.4.3"
+http = "1.4.0"
+http-body-util = "0.1.3"
 rand = { version = "0.10.1", default-features = false, features = ["std_rng"] }
+rmcp = { version = "3.12.1", default-features = false }
+schemars = "1.2.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = "1.54.1"
+toml = "1.2.3"
+tower = { version = "0.5.3", features = ["util"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+uuid = { version = "1.29.3", features = ["v4"] }
 # Fijadas exactas (ADR 0002): actualizar Wasmtime es un cambio deliberado que revisa sus avisos de seguridad.
 # Sin `wat`, gc, threads ni depuración: menos superficie; solo se aceptan binarios Wasm.
 wasmtime = { version = "=51.0.0", default-features = false, features = ["cranelift", "runtime", "std", "async", "parallel-compilation"] }

@@ -1,0 +1,21 @@
+# Imagen de producción del agent-sandbox: binario estático en una base mínima, usuario sin privilegios.
+FROM rust:1.100-slim-bookworm AS build
+WORKDIR /src
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p sandbox-server \
+ && cp target/release/agent-sandbox /usr/local/bin/agent-sandbox
+
+FROM debian:bookworm-slim
+RUN useradd --system --uid 10001 --home-dir /var/lib/agent-sandbox sandbox \
+ && mkdir -p /var/lib/agent-sandbox /etc/agent-sandbox \
+ && chown sandbox /var/lib/agent-sandbox
+COPY --from=build /usr/local/bin/agent-sandbox /usr/local/bin/agent-sandbox
+USER sandbox
+ENV SANDBOX_CONFIG=/etc/agent-sandbox/sandbox.toml \
+    SANDBOX_LISTEN=0.0.0.0:7700 \
+    LOG_FORMAT=json
+EXPOSE 7700
+ENTRYPOINT ["agent-sandbox"]
+CMD ["serve"]
