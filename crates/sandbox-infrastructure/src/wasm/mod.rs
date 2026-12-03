@@ -9,6 +9,7 @@ mod limiter;
 mod output;
 mod state;
 mod ticker;
+mod tools;
 
 pub use engine::{EngineSettings, WasmtimeEngine};
 pub use filesystem::VolumeSettings;

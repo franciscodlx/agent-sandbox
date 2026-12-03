@@ -8,6 +8,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && cp target/release/agent-sandbox /usr/local/bin/agent-sandbox
 
 FROM debian:bookworm-slim
+# Raíces de CA: el cliente del MCP Gateway (rustls) verifica TLS con el almacén del sistema.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 10001 --home-dir /var/lib/agent-sandbox sandbox \
  && mkdir -p /var/lib/agent-sandbox /etc/agent-sandbox \
  && chown sandbox /var/lib/agent-sandbox

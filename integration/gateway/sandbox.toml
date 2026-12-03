@@ -2,7 +2,8 @@
 # (`tnt_acme`), que es lo que llega en `_meta["io.mcp-gateway/identity"].tenantId`.
 #
 # La credencial de servicio NO está aquí: up.sh genera una y pasa su hash por
-# SANDBOX_SERVICE_TOKEN_SHA256; el gateway la lee de Vault.
+# SANDBOX_SERVICE_TOKEN_SHA256; el gateway la lee de Vault. Tampoco el secreto del cliente de
+# servicio con el que el invitado llama herramientas: llega por SANDBOX_GATEWAY_SECRET_TNT_ACME.
 
 [server]
 listen = "0.0.0.0:7700"
@@ -10,6 +11,13 @@ listen = "0.0.0.0:7700"
 allowed_hosts = ["agent-sandbox", "localhost", "127.0.0.1"]
 # El /mcp del gateway admite cuerpos de 1 MB: módulos de hasta ~750 KB en base64.
 max_module_kib = 768
+
+# Herramientas del invitado (ADR 0009): el sandbox llama al gateway como cliente de servicio
+# del tenant; el gateway vuelve a autorizar (rol del cliente), limita y audita.
+[gateway]
+url = "http://gateway:7400"
+call_timeout_ms = 5_000
+max_response_kib = 256
 
 [storage]
 data_dir = "/var/lib/agent-sandbox"
@@ -19,13 +27,18 @@ poemas = "/srv/volumes/poemas"
 
 [[tenants]]
 id = "tnt_acme"
-limits.defaults = { memory_mib = 64,  fuel = 1_000_000_000,  wall_ms = 2_000,  output_kib = 64,  disk_mib = 16 }
-limits.ceiling  = { memory_mib = 256, fuel = 20_000_000_000, wall_ms = 10_000, output_kib = 256, disk_mib = 64 }
+limits.defaults = { memory_mib = 64,  fuel = 1_000_000_000,  wall_ms = 2_000,  output_kib = 64,  disk_mib = 16, tool_calls = 8 }
+limits.ceiling  = { memory_mib = 256, fuel = 20_000_000_000, wall_ms = 10_000, output_kib = 256, disk_mib = 64, tool_calls = 32 }
 [tenants.capabilities]
 workspace = true
 random = true
 env = ["LANG", "TZ"]
 volumes = { poemas = "ro" }
+# Solo lectura de finanzas. `finance.approve_payment` no: un módulo nunca aprueba pagos.
+tools = ["finance.list_overdue_invoices", "finance.get_invoice"]
+[tenants.gateway_client]
+client_id = "svc-reporting-bot"
+client_secret_env = "SANDBOX_GATEWAY_SECRET_TNT_ACME"
 
 # globex existe en el gateway pero aquí solo puede cómputo puro con límites estrechos.
 [[tenants]]

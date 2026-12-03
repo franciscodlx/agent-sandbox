@@ -9,8 +9,9 @@ use thiserror::Error;
 
 use crate::ports::{
     EngineError, ExecutionJournal, IdGenerator, Job, JournalEntry, ModuleRepository, PolicyRepository,
-    PortError, WasmEngine,
+    PortError, ToolGateway, WasmEngine,
 };
+use crate::tools::{SessionScope, ToolSession};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RunError {
@@ -42,6 +43,7 @@ pub struct RunInSandbox {
     engine: Arc<dyn WasmEngine>,
     journal: Arc<dyn ExecutionJournal>,
     ids: Arc<dyn IdGenerator>,
+    tools: Arc<dyn ToolGateway>,
 }
 
 impl std::fmt::Debug for RunInSandbox {
@@ -57,6 +59,7 @@ impl RunInSandbox {
         engine: Arc<dyn WasmEngine>,
         journal: Arc<dyn ExecutionJournal>,
         ids: Arc<dyn IdGenerator>,
+        tools: Arc<dyn ToolGateway>,
     ) -> Self {
         Self {
             policies,
@@ -64,6 +67,7 @@ impl RunInSandbox {
             engine,
             journal,
             ids,
+            tools,
         }
     }
 
@@ -111,6 +115,17 @@ impl RunInSandbox {
             })
             .await?;
 
+        let tools = ToolSession::new(
+            self.tools.clone(),
+            self.journal.clone(),
+            SessionScope {
+                principal: principal.clone(),
+                execution_id: id.clone(),
+                correlation: correlation.clone(),
+                granted: authorization.grant().tools().clone(),
+                budget: authorization.limits().tool_calls,
+            },
+        );
         let result = self
             .engine
             .execute(Job {
@@ -122,6 +137,7 @@ impl RunInSandbox {
                 stdin: request.stdin,
                 files: request.files,
                 authorization: authorization.clone(),
+                tools,
             })
             .await;
 

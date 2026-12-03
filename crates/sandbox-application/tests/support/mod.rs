@@ -9,8 +9,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sandbox_application::ports::{
     EngineError, ExecutionJournal, IdGenerator, Job, JournalEntry, ModuleBytes, ModuleRejected,
-    ModuleRepository, PolicyRepository, PortError, WasmEngine,
+    ModuleRepository, PolicyRepository, PortError, ToolGateway, ToolGatewayError, ToolInvocation, ToolReply,
+    WasmEngine,
 };
+use sandbox_application::tools::ToolResponse;
 use sandbox_application::{RunInSandbox, UploadModule};
 use sandbox_domain::{
     Artifacts, CapabilityRequest, CapturedOutput, ExecutionId, ExecutionOutcome, ExecutionRequest, FileSet,
@@ -32,6 +34,7 @@ pub fn limit_policy() -> LimitPolicy {
         wall_time: Duration::from_secs(1),
         output_bytes: 64 << 10,
         disk_bytes: 8 << 20,
+        tool_calls: 8,
     };
     LimitPolicy::new(
         defaults,
@@ -69,6 +72,7 @@ pub fn ok_outcome(stdout: &str) -> ExecutionOutcome {
             fuel_consumed: 42,
             peak_memory_bytes: 65_536,
             wall_time: Duration::from_millis(3),
+            tool_calls: 0,
         },
     }
 }
@@ -124,10 +128,15 @@ impl PolicyRepository for MemoryPolicies {
     }
 }
 
-/// Motor guionizado: devuelve la respuesta configurada y recuerda los trabajos recibidos.
+/// Motor guionizado: hace las llamadas a herramientas del guion (como lo haría un invitado),
+/// devuelve la respuesta configurada y recuerda los trabajos recibidos.
 pub struct ScriptedEngine {
     pub response: Mutex<Result<ExecutionOutcome, EngineError>>,
     pub jobs: Mutex<Vec<Job>>,
+    /// `(herramienta, argumentos)` que el "invitado" pide, en orden.
+    pub tool_script: Vec<(String, String)>,
+    /// Lo que recibió el "invitado" en cada llamada.
+    pub tool_responses: Mutex<Vec<ToolResponse>>,
 }
 
 impl ScriptedEngine {
@@ -135,7 +144,14 @@ impl ScriptedEngine {
         Self {
             response: Mutex::new(response),
             jobs: Mutex::new(Vec::new()),
+            tool_script: Vec::new(),
+            tool_responses: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn calling(mut self, tool: &str, arguments: &str) -> Self {
+        self.tool_script.push((tool.into(), arguments.into()));
+        self
     }
 }
 
@@ -151,6 +167,10 @@ impl WasmEngine for ScriptedEngine {
     }
 
     async fn execute(&self, job: Job) -> Result<ExecutionOutcome, EngineError> {
+        for (tool, arguments) in &self.tool_script {
+            let response = job.tools.call(tool, arguments.as_bytes().to_vec()).await;
+            self.tool_responses.lock().unwrap().push(response);
+        }
         self.jobs.lock().unwrap().push(job);
         self.response.lock().unwrap().clone()
     }
@@ -175,6 +195,30 @@ impl ExecutionJournal for RecordingJournal {
     }
 }
 
+/// Gateway falso: responde según la herramienta y recuerda cada invocación.
+///
+/// - `*.fail` → `isError`; `*.down` → no disponible; el resto → éxito con eco del nombre.
+#[derive(Default)]
+pub struct FakeGateway {
+    pub invocations: Mutex<Vec<ToolInvocation>>,
+}
+
+#[async_trait]
+impl ToolGateway for FakeGateway {
+    async fn call(&self, invocation: &ToolInvocation) -> Result<ToolReply, ToolGatewayError> {
+        self.invocations.lock().unwrap().push(invocation.clone());
+        let tool = invocation.tool.as_str();
+        let action = tool.rsplit('.').next();
+        if action == Some("down") {
+            return Err(ToolGatewayError::Unavailable("conexión rechazada".into()));
+        }
+        Ok(ToolReply {
+            is_error: action == Some("fail"),
+            body: format!(r#"{{"tool":"{tool}"}}"#).into_bytes(),
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct SequentialIds(AtomicUsize);
 
@@ -191,6 +235,7 @@ pub struct World {
     pub modules: Arc<MemoryModules>,
     pub engine: Arc<ScriptedEngine>,
     pub journal: Arc<RecordingJournal>,
+    pub gateway: Arc<FakeGateway>,
 }
 
 impl World {
@@ -200,6 +245,7 @@ impl World {
             modules: Arc::new(MemoryModules::default()),
             engine: Arc::new(engine),
             journal: Arc::new(journal),
+            gateway: Arc::new(FakeGateway::default()),
         }
     }
 
@@ -210,6 +256,7 @@ impl World {
             self.engine.clone(),
             self.journal.clone(),
             Arc::new(SequentialIds::default()),
+            self.gateway.clone(),
         )
     }
 
@@ -234,6 +281,9 @@ impl World {
                 JournalEntry::Denied { .. } => "denied",
                 JournalEntry::Started { .. } => "started",
                 JournalEntry::Finished { .. } => "finished",
+                JournalEntry::ToolRequested { granted: true, .. } => "tool_requested",
+                JournalEntry::ToolRequested { granted: false, .. } => "tool_denied",
+                JournalEntry::ToolCompleted { .. } => "tool_completed",
             })
             .collect()
     }

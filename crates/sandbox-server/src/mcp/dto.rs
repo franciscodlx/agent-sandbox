@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use sandbox_domain::{
     Access, CapabilityRequest, CapturedOutput, EnvName, EnvValue, ExecutionOutcome, ExecutionRequest,
     FileSet, GuestPath, LimitKind, LimitRequest, ModuleDigest, Mount, Principal, RelativePath,
-    ResourceLimits, SandboxPolicy, Termination, VolumeName,
+    ResourceLimits, SandboxPolicy, Termination, ToolName, VolumeName,
 };
 use schemars::JsonSchema;
 
@@ -88,6 +88,11 @@ pub struct CapabilitiesInput {
     /// Aleatoriedad real. Sin ella, es determinista.
     #[serde(default)]
     pub random: bool,
+    /// Herramientas del MCP Gateway que el módulo podrá invocar (nombres calificados, p. ej.
+    /// `finance.get_invoice`), dentro de las que permite la política. El módulo las llama con
+    /// la ABI `agent_sandbox_tools`; cada llamada cuenta contra `limits.tool_calls`.
+    #[serde(default)]
+    pub tools: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -116,6 +121,8 @@ pub struct LimitsInput {
     pub wall_ms: Option<u64>,
     pub output_kib: Option<u64>,
     pub disk_mib: Option<u64>,
+    /// Llamadas a herramientas permitidas en la ejecución (concedidas o no, todas cuentan).
+    pub tool_calls: Option<u64>,
 }
 
 /// Nombre que recibe el invitado como `argv[0]`.
@@ -180,6 +187,15 @@ impl RunInput {
                 });
             }));
         }
+        for name in &self.capabilities.tools {
+            check(
+                ToolName::parse(name)
+                    .map(|tool| {
+                        capabilities.tools.insert(tool);
+                    })
+                    .map_err(|e| e.to_string()),
+            );
+        }
         for (name, value) in &self.capabilities.env {
             let parsed = EnvName::parse(name).and_then(|n| Ok((n.clone(), EnvValue::parse(&n, value)?)));
             check(
@@ -222,6 +238,7 @@ impl From<LimitsInput> for LimitRequest {
             wall_time: input.wall_ms.map(Duration::from_millis),
             output_bytes: input.output_kib.map(|v| v.saturating_mul(1 << 10)),
             disk_bytes: input.disk_mib.map(|v| v.saturating_mul(1 << 20)),
+            tool_calls: input.tool_calls,
         }
     }
 }
@@ -295,7 +312,9 @@ pub struct UsageOutput {
     /// Si se cortó por tiempo real, el combustible es solo una cota inferior.
     pub fuel_is_lower_bound: bool,
     pub peak_memory_bytes: u64,
+    /// Incluye la espera de las herramientas.
     pub wall_ms: u64,
+    pub tool_calls: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
@@ -305,6 +324,7 @@ pub struct LimitsOutput {
     pub wall_ms: u64,
     pub output_kib: u64,
     pub disk_mib: u64,
+    pub tool_calls: u64,
 }
 
 impl From<ResourceLimits> for LimitsOutput {
@@ -315,6 +335,7 @@ impl From<ResourceLimits> for LimitsOutput {
             wall_ms: limits.get(LimitKind::WallTime),
             output_kib: limits.output_bytes >> 10,
             disk_mib: limits.disk_bytes >> 20,
+            tool_calls: limits.tool_calls,
         }
     }
 }
@@ -326,6 +347,7 @@ fn limit_name(kind: LimitKind) -> &'static str {
         LimitKind::WallTime => "wall_time",
         LimitKind::Output => "output",
         LimitKind::Disk => "disk",
+        LimitKind::ToolCalls => "tool_calls",
     }
 }
 
@@ -410,6 +432,7 @@ impl RunOutput {
                     }),
                 peak_memory_bytes: outcome.usage.peak_memory_bytes,
                 wall_ms: u64::try_from(outcome.usage.wall_time.as_millis()).unwrap_or(u64::MAX),
+                tool_calls: outcome.usage.tool_calls,
             },
             limits: limits.into(),
         }
@@ -427,6 +450,8 @@ pub struct PolicyOutput {
     pub env: Vec<String>,
     pub wall_clock: bool,
     pub random: bool,
+    /// Herramientas del gateway que se pueden pedir en `capabilities.tools`.
+    pub tools: Vec<String>,
     pub input: InputLimitsOutput,
 }
 
@@ -463,6 +488,7 @@ impl PolicyOutput {
             env: policy.env_allowed().iter().map(ToString::to_string).collect(),
             wall_clock: policy.wall_clock_allowed(),
             random: policy.random_allowed(),
+            tools: policy.tools_allowed().iter().map(ToString::to_string).collect(),
             input: InputLimitsOutput {
                 max_args: input.max_args,
                 max_arg_bytes: input.max_arg_bytes,

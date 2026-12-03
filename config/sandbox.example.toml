@@ -11,6 +11,14 @@ max_module_kib = 8192
 # Esta es la de desarrollo: "sbx_dev_solo_para_desarrollo_local_no_usar_en_prod"
 service_token_sha256 = ["a810695fa5b1ba09fe6c7440b3c64310ba748763e6d0df1b4f4ca79351a20579"]
 
+# Herramientas del invitado (ADR 0009): el módulo llama herramientas del MCP Gateway con la ABI
+# `agent_sandbox_tools`; el sandbox las pide como cliente de servicio del tenant. Descomenta y
+# añade a un tenant `capabilities.tools` + `[tenants.gateway_client]` (ver integration/gateway).
+# [gateway]
+# url = "http://localhost:7400"   # base, sin /mcp
+# call_timeout_ms = 10_000
+# max_response_kib = 256
+
 [storage]
 data_dir = "../.data"          # módulos, bitácora y espacios de trabajo
 journal_fsync = true
@@ -37,6 +45,10 @@ random = true
 wall_clock = false
 env = ["LANG", "TZ"]
 volumes = { poemas = "ro" }
+# tools = ["finance.get_invoice"]             # requiere [gateway] y:
+# [tenants.gateway_client]
+# client_id = "svc-agent-sandbox-acme"
+# client_secret_env = "SANDBOX_GATEWAY_SECRET_ACME"   # el secreto nunca en este archivo
 
 # Un tenant mínimo: solo cómputo puro con límites estrechos.
 [[tenants]]

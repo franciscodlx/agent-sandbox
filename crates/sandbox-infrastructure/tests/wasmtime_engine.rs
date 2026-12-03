@@ -7,9 +7,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use sandbox_application::ports::{EngineError, Job, WasmEngine};
-use sandbox_domain::{
-    EnvName, EnvValue, ExecutionOutcome, ExecutionRequest, LimitKind, Termination, ToolName, Trap,
-};
+use sandbox_domain::{EnvName, EnvValue, ExecutionOutcome, ExecutionRequest, LimitKind, Termination, Trap};
 use sandbox_infrastructure::{EngineSettings, WasmtimeEngine};
 use support::{MIB, job_for, wasm};
 
@@ -369,18 +367,6 @@ fn text_format_is_not_accepted_only_binaries() {
     assert!(
         engine().validate(guest("", "", "").as_bytes()).is_err(),
         "sin la feature `wat` en producción"
-    );
-}
-
-#[tokio::test]
-async fn capabilities_the_engine_cannot_deliver_yet_are_refused_not_ignored() {
-    let job = job_with(wasm(&guest("", "", "")), |r| {
-        r.capabilities.tools = [ToolName::parse("github.search").unwrap()].into();
-    });
-    let error = engine().execute(job).await.unwrap_err();
-    assert!(
-        matches!(error, EngineError::CapabilityUnavailable(_)),
-        "{error:?}"
     );
 }
 

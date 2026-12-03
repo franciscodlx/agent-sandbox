@@ -16,6 +16,18 @@ TOKEN=$(cat "$STATE/service-token")
 printf 'SANDBOX_SERVICE_TOKEN_SHA256=%s\n' "$(printf %s "$TOKEN" | shasum -a 256 | cut -d' ' -f1)" > "$STATE/compose.env"
 echo "el sandbox recibe solo el hash (SANDBOX_SERVICE_TOKEN_SHA256)"
 
+say "Cliente de servicio del gateway para las herramientas del invitado (ADR 0009)"
+# El gateway no tiene API para dar de alta clientes de servicio: su seed demo trae uno
+# (svc-reporting-bot, rol finance-analyst) en tnt_acme. Se lee del repo del gateway para no
+# copiar su secreto aquí. En producción: un cliente dedicado por tenant con el rol mínimo.
+GATEWAY_CLIENT_SECRET=${SANDBOX_GATEWAY_SECRET_TNT_ACME:-$(
+  sed -n "/DEMO_SERVICE_CLIENT = {/,/};/s/.*clientSecret: '\([^']*\)'.*/\1/p" "$GATEWAY_REPO/src/main/demo-seed.ts"
+)}
+[[ -n "$GATEWAY_CLIENT_SECRET" ]] || die "no encontré el secreto del cliente demo del gateway (define SANDBOX_GATEWAY_SECRET_TNT_ACME)"
+printf 'SANDBOX_GATEWAY_SECRET_TNT_ACME=%s\n' "$GATEWAY_CLIENT_SECRET" >> "$STATE/compose.env"
+chmod 600 "$STATE/compose.env"
+echo "tnt_acme → svc-reporting-bot (secreto por SANDBOX_GATEWAY_SECRET_TNT_ACME, nunca en sandbox.toml)"
+
 say "Stack: postgres, redis, vault, idp, upstream demo, gateway y agent-sandbox"
 for port in 7400 7820 7402; do
   if lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null 2>&1 && ! "${COMPOSE[@]}" ps -q gateway 2>/dev/null | grep -q .; then
@@ -23,6 +35,10 @@ for port in 7400 7820 7402; do
   fi
 done
 "${COMPOSE[@]}" up -d --build --wait
+
+say "El cliente de servicio obtiene token (client_credentials, scope tools:call)"
+curl -sSf -u "svc-reporting-bot:$GATEWAY_CLIENT_SECRET" -d grant_type=client_credentials -d scope=tools:call \
+  "$GATEWAY_URL/token" | jq -r '"  token \(.token_type) por \(.expires_in)s, scope \(.scope)"'
 
 say "Credencial en Vault (el gateway la resuelve al conectar; en su base solo hay una referencia)"
 curl -sSf -X POST "$VAULT_URL/v1/secret/data/$VAULT_PATH" -H "X-Vault-Token: $VAULT_TOKEN" \

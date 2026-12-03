@@ -15,6 +15,7 @@ name = "agent-sandbox"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 sandbox-domain.workspace = true
 sandbox-application.workspace = true
 sandbox-infrastructure.workspace = true

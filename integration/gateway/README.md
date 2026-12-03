@@ -4,10 +4,15 @@ Un agente nunca habla con el sandbox: habla con el [MCP Gateway](../../../mcp-ga
 autentica (OAuth 2.1), autoriza por rol, aplica cuotas, audita y llama al sandbox con una
 credencial de servicio guardada en Vault. Detalle en el [ADR 0008](../../docs/adr/0008-integracion-con-el-mcp-gateway.md).
 
+Y en sentido contrario: el módulo que corre en el sandbox puede llamar herramientas del gateway
+(`finance.*`) con la ABI `agent_sandbox_tools`; el sandbox las pide como cliente de servicio del
+tenant ([ADR 0009](../../docs/adr/0009-herramientas-desde-el-invitado.md)).
+
 ```
 agente ──OAuth 2.1──▶ gateway :7400 ──Bearer (Vault) + _meta{tenantId, subject, requestId}──▶ agent-sandbox:7700
                       rol sandbox-user                                                       política del tenant
                       auditoría (requestId)  ◀──────────── correlation_id ────────────────▶  bitácora JSONL
+                      ◀── client_credentials (svc-reporting-bot) + X-Request-Id <ejecución>.t<n> ── módulo Wasm
 ```
 
 ## Requisitos
@@ -37,9 +42,19 @@ duplica nada.
 | Carol pide 4 GiB, reloj real y el volumen en `rw` | **sandbox** | `policy_denied` con los 3 motivos |
 | El gateway llama al sandbox sin credencial desde la red interna | sandbox | 401 |
 | Auditorías | ambos | `requestId` del gateway = `correlation_id` del sandbox |
+| `invoice_audit.wasm` llama `finance.list_overdue_invoices` y `finance.get_invoice` | sandbox (concesión) + gateway (rol del cliente) | informe de facturas vencidas como artefacto |
+| El mismo módulo intenta `finance.approve_payment` | **sandbox** (no concedida) | `denied` dentro del módulo; no sale |
+| Carol pide `capabilities.tools: ["finance.approve_payment"]` | **sandbox** (política) | `policy_denied` |
+| Auditorías de herramientas | ambos | `tool_requested`/`tool_completed` en el sandbox; `requestId=<ejecución>.t<n>` con actor `svc-reporting-bot` en el gateway |
+
+> El upstream ve al cliente de servicio (`requestedBy: svc-reporting-bot`), no a Carol: el gateway
+> no tiene *token exchange* todavía. Por eso la política solo permite herramientas de lectura.
+> Ver las consecuencias del ADR 0009.
 
 ## Datos
 
 - Credencial: `.data/integration/service-token` (chmod 600, ignorado por git).
-- Hash para el sandbox: `.data/integration/compose.env`.
+- Hash para el sandbox y secreto del cliente de servicio: `.data/integration/compose.env` (chmod 600, ignorado).
+  El secreto es el del cliente demo del seed del gateway; `up.sh` lo lee de `src/main/demo-seed.ts`
+  (o de `SANDBOX_GATEWAY_SECRET_TNT_ACME` si lo defines).
 - Bitácora del sandbox: `docker compose -f integration/gateway/docker-compose.yml --env-file .data/integration/compose.env exec agent-sandbox cat /var/lib/agent-sandbox/journal.jsonl`.

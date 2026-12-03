@@ -18,6 +18,8 @@ services:
     image: agent-sandbox:dev
     environment:
       SANDBOX_SERVICE_TOKEN_SHA256: ${SANDBOX_SERVICE_TOKEN_SHA256:?ejecuta integration/gateway/up.sh}
+      # Secreto del cliente de servicio con el que el invitado llama herramientas (ADR 0009).
+      SANDBOX_GATEWAY_SECRET_TNT_ACME: ${SANDBOX_GATEWAY_SECRET_TNT_ACME:?ejecuta integration/gateway/up.sh}
       RUST_LOG: info
     volumes:
       - ./sandbox.toml:/etc/agent-sandbox/sandbox.toml:ro

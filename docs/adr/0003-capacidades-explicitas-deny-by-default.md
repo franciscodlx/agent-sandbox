@@ -26,7 +26,7 @@ global, solo descriptores de directorios preabiertos que el host decidió entreg
    | Variables de entorno | Entorno vacío | Solo los nombres permitidos; valores fuera de logs (`Debug` los oculta). |
    | Reloj real | Reloj fijo | Reloj del host. |
    | Aleatoriedad real | Generador determinista con semilla fija | Fuente segura del host. |
-   | Herramientas MCP | No puede llamar herramientas | Solo las nombradas, vía MCP Gateway (que vuelve a autorizar y audita). |
+   | Herramientas MCP | No puede llamar herramientas | Solo las nombradas, vía MCP Gateway (que vuelve a autorizar y audita), con presupuesto `tool_calls` (ADR 0009). |
 
 5. **No hay capacidad de red.** WASI preview 1 no tiene sockets y el sandbox no añade
    importaciones de red. Toda salida al exterior pasa por herramientas del gateway: un solo

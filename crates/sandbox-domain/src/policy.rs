@@ -339,6 +339,7 @@ mod tests {
             wall_time: Duration::from_secs(1),
             output_bytes: 64 << 10,
             disk_bytes: 8 << 20,
+            tool_calls: 8,
         };
         let ceiling = ResourceLimits {
             memory_bytes: 64 << 20,

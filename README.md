@@ -23,7 +23,8 @@ agente ─▶ MCP Gateway ─▶ agent-sandbox ─▶ [ política → autorizaci
 | Agota la memoria | Limitador de memoria por ejecución. |
 | Inunda la salida | Búferes acotados con marca `truncated`. |
 | Un tenant usa módulos de otro | Almacén direccionado por contenido y particionado por tenant. |
-| "¿Quién ejecutó qué, con qué permisos?" | Bitácora: subida, rechazo, inicio (con autorización completa) y fin. |
+| Usa herramientas que no debe, o sin parar | Solo las que la política permite **y** el `run` pide; presupuesto `tool_calls` que cuenta cada intento; el gateway vuelve a autorizar (ADR 0009). |
+| "¿Quién ejecutó qué, con qué permisos?" | Bitácora: subida, rechazo, inicio (con autorización completa), cada herramienta pedida y su resultado, y fin. |
 
 ## Empezar
 
@@ -37,7 +38,7 @@ scripts/demo-mcp.sh              # describe_policy → upload_module → run, de
 
 ```bash
 integration/gateway/up.sh        # gateway + sandbox; credencial en Vault; upstream "sandbox" y rol registrados
-integration/gateway/demo.sh      # un usuario con OAuth usa sandbox.* a través del gateway
+integration/gateway/demo.sh      # un usuario con OAuth usa sandbox.*; el módulo llama finance.* por el gateway
 ```
 
 Ver [integration/gateway/README.md](integration/gateway/README.md).
@@ -46,13 +47,29 @@ Ver [integration/gateway/README.md](integration/gateway/README.md).
 
 | Herramienta | Para |
 |---|---|
-| `describe_policy` | Qué puede pedir tu tenant: límites por defecto y máximos, volúmenes, espacio de trabajo, env, reloj, azar. |
+| `describe_policy` | Qué puede pedir tu tenant: límites por defecto y máximos, volúmenes, espacio de trabajo, env, reloj, azar, herramientas. |
 | `upload_module` | `{wasm_base64}` → `{module: "sha256:…"}`. Idempotente. |
 | `run` | `{module, args, stdin, files, capabilities, limits}` → `termination`, stdout/stderr, `artifacts`, consumo. Agotar un límite no es error. |
 
 Cada petición necesita `Authorization: Bearer <credencial de servicio>` (la del MCP Gateway) y la
 identidad en `_meta["io.mcp-gateway/identity"] = {tenantId, subject}`. Los fallos llegan como
 `isError` con `error.code` estable (`policy_denied`, `module_not_found`, …). Detalle en el ADR 0007.
+
+### Herramientas desde el módulo (ADR 0009)
+
+Con `capabilities.tools: ["finance.get_invoice"]` (y la herramienta permitida en la política),
+el módulo puede llamarla importando `agent_sandbox_tools`:
+
+```text
+call(name_ptr, name_len, args_ptr, args_len, result_len_ptr) -> status   # 0 ok · 1 tool_error · 2 denied
+read_result(buf_ptr, buf_len) -> bytes | -1 | -2                          # 3 budget_exhausted · 4 invalid_request · 5 unavailable
+```
+
+El resultado es el JSON MCP de la herramienta (o `{"error","message"}`). Envoltura para Rust:
+`examples/guests/src/tools.rs`; ejemplo completo: `examples/guests/src/bin/invoice_audit.rs`. El
+sandbox llama al gateway como cliente de servicio del tenant (`[gateway]` +
+`[tenants.gateway_client]` en la configuración): **el upstream ve a ese cliente, no al usuario**
+(sin *token exchange* en el gateway todavía; ver consecuencias del ADR 0009).
 
 ## Estado y roadmap
 
@@ -65,8 +82,8 @@ Se construye por iteraciones; cada una deja `scripts/check.sh` en verde.
 | 3 | Volúmenes `ro`/`rw` por tenant, espacio de trabajo efímero con archivos de entrada y artefactos, cuota de disco exacta por instrumentación del módulo, ADR 0006 | ✅ |
 | 4 | Servidor MCP (rmcp, Streamable HTTP sin sesión, host `:7780`): `describe_policy`, `upload_module`, `run`; credencial de servicio + identidad en `_meta`; políticas TOML; almacén y bitácora; Docker endurecido; ADR 0007 | ✅ |
 | 5 | Integración con MCP Gateway: stack conjunto (sandbox no publicado), credencial en Vault, upstream + rol por API, doble autorización, auditorías cruzadas por `requestId`, ADR 0008 | ✅ |
-| 6 | Herramientas desde el invitado: llamadas a herramientas MCP vía gateway con capacidad explícita | ⏳ |
-| 7 | Rendimiento y operación: caché de módulos compilados, pooling allocator, control de admisión, OpenTelemetry + Prometheus | |
+| 6 | Herramientas desde el invitado: ABI `agent_sandbox_tools`, `ToolSession` (concesión, presupuesto `tool_calls`, auditoría antes y después), cliente de servicio por tenant con `client_credentials`, `X-Request-Id` cruzado, ADR 0009 | ✅ |
+| 7 | Rendimiento y operación: caché de módulos compilados, pooling allocator, control de admisión, OpenTelemetry + Prometheus | ⏳ |
 | 8 | Runtimes de lenguaje: JavaScript/Python compilados a Wasm para código generado por agentes | |
 | 9 | Endurecimiento: contenedor sin privilegios, seccomp, fuzzing de la política, CI | |
 

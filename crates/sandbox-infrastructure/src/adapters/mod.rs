@@ -1,9 +1,11 @@
-//! Adaptadores de persistencia y utilidades de los puertos.
+//! Adaptadores de persistencia, del MCP Gateway y utilidades de los puertos.
 
+mod gateway;
 mod ids;
 mod journal;
 mod modules;
 
+pub use gateway::{GatewaySettings, McpGatewayTools, ORIGIN_META_KEY, Secret, ServiceClient};
 pub use ids::UuidIds;
 pub use journal::JsonlJournal;
 pub use modules::{FsModuleRepository, digest_of};

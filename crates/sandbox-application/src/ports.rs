@@ -1,14 +1,18 @@
 //! Puertos: lo que los casos de uso necesitan del exterior. Los adaptadores viven en
 //! infraestructura (Wasmtime, disco, MCP Gateway); los tests usan dobles.
 
+use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use sandbox_domain::{
     Authorization, CorrelationId, ExecutionId, ExecutionOutcome, FileSet, ModuleDigest, PolicyViolation,
-    Principal, SandboxPolicy, TenantId,
+    Principal, SandboxPolicy, TenantId, ToolName,
 };
 use thiserror::Error;
+
+use crate::tools::{ToolSession, ToolStatus};
 
 /// Fallo opaco de un adaptador (disco, red, base). El mensaje es para operadores, no para el agente.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -66,6 +70,9 @@ pub struct Job {
     /// Archivos iniciales del espacio de trabajo (la política ya validó que hay uno).
     pub files: FileSet,
     pub authorization: Authorization,
+    /// Única vía del invitado hacia las herramientas: aplica la concesión, el presupuesto y la
+    /// auditoría de cada llamada (ADR 0009).
+    pub tools: ToolSession,
 }
 
 /// Motor de aislamiento (Wasmtime en producción).
@@ -77,10 +84,10 @@ pub trait WasmEngine: Send + Sync {
 }
 
 /// Evento de auditoría de una ejecución.
-#[derive(Debug, Clone, PartialEq, Eq)]
 ///
 /// `correlation` es el id de la petición en el sistema que llama (p. ej. el `requestId` del
 /// MCP Gateway), para cruzar esta bitácora con su auditoría.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JournalEntry {
     ModuleStored {
         correlation: Option<CorrelationId>,
@@ -107,6 +114,30 @@ pub enum JournalEntry {
         principal: Principal,
         result: Result<ExecutionOutcome, EngineError>,
     },
+    /// El invitado pidió una herramienta. Se registra **antes** de llamar al gateway: sin este
+    /// evento la llamada no sale. Los argumentos no se auditan aquí (pueden llevar datos).
+    ToolRequested {
+        correlation: Option<CorrelationId>,
+        id: ExecutionId,
+        principal: Principal,
+        sequence: u64,
+        tool: ToolName,
+        /// `false` si la concesión de la ejecución no la incluye: no sale del sandbox.
+        granted: bool,
+    },
+    /// Resultado de una llamada que salió al gateway.
+    ToolCompleted {
+        correlation: Option<CorrelationId>,
+        id: ExecutionId,
+        principal: Principal,
+        sequence: u64,
+        tool: ToolName,
+        status: ToolStatus,
+        response_bytes: usize,
+        elapsed: Duration,
+        /// Detalle para operadores cuando el gateway no respondió (nunca llega al invitado).
+        detail: Option<String>,
+    },
 }
 
 /// Bitácora de auditoría. Si no se puede registrar el inicio, no se ejecuta.
@@ -117,4 +148,72 @@ pub trait ExecutionJournal: Send + Sync {
 
 pub trait IdGenerator: Send + Sync {
     fn execution_id(&self) -> ExecutionId;
+}
+
+/// Llamada a una herramienta, ya autorizada por la [`ToolSession`] de la ejecución.
+#[derive(Clone)]
+pub struct ToolInvocation {
+    pub principal: Principal,
+    pub execution_id: ExecutionId,
+    pub correlation: Option<CorrelationId>,
+    /// 1, 2, 3… dentro de la ejecución: con el id forma una referencia única para el gateway.
+    pub sequence: u64,
+    pub tool: ToolName,
+    /// Argumentos tal como los escribió el invitado (se espera un objeto JSON en UTF-8; el
+    /// adaptador lo valida).
+    pub arguments: Vec<u8>,
+}
+
+/// Los argumentos pueden llevar datos del usuario: `Debug` no los muestra.
+impl fmt::Debug for ToolInvocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolInvocation")
+            .field("principal", &self.principal)
+            .field("execution_id", &self.execution_id)
+            .field("sequence", &self.sequence)
+            .field("tool", &self.tool)
+            .field("arguments", &format_args!("<{} bytes>", self.arguments.len()))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Respuesta de la herramienta: el resultado MCP (`content`, `structuredContent`, `isError`)
+/// como JSON, sin reinterpretar.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ToolReply {
+    /// `isError` del resultado MCP: la herramienta corrió y falló (o el gateway la negó).
+    pub is_error: bool,
+    pub body: Vec<u8>,
+}
+
+impl fmt::Debug for ToolReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ToolReply(is_error: {}, <{} bytes>)",
+            self.is_error,
+            self.body.len()
+        )
+    }
+}
+
+/// Por qué una llamada no obtuvo respuesta de la herramienta.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ToolGatewayError {
+    /// Los argumentos no son un objeto JSON. El mensaje sí puede verlo el invitado.
+    #[error("argumentos inválidos: {0}")]
+    InvalidArguments(String),
+    /// El gateway limitó la tasa de llamadas.
+    #[error("el gateway limitó la tasa de llamadas")]
+    RateLimited,
+    /// Red, credenciales, timeout o respuesta ilegible. Solo para operadores.
+    #[error("gateway no disponible: {0}")]
+    Unavailable(String),
+}
+
+/// Salida al MCP Gateway (ADR 0009). El adaptador se autentica como cliente de servicio del
+/// tenant de `invocation.principal`; el gateway vuelve a autorizar, limitar y auditar.
+#[async_trait]
+pub trait ToolGateway: Send + Sync {
+    async fn call(&self, invocation: &ToolInvocation) -> Result<ToolReply, ToolGatewayError>;
 }

@@ -18,6 +18,7 @@ use sandbox_domain::{
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::adapters::{GatewaySettings, Secret, ServiceClient};
 use crate::wasm::{EngineSettings, VolumeSettings};
 
 #[derive(Debug, Error)]
@@ -51,8 +52,31 @@ struct FileConfig {
     storage: StorageSection,
     #[serde(default)]
     engine: EngineSection,
+    /// Salida a las herramientas del MCP Gateway (ADR 0009). Sin esta sección, ningún tenant
+    /// puede tener herramientas permitidas.
+    gateway: Option<GatewaySection>,
     #[serde(default)]
     tenants: Vec<TenantSection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GatewaySection {
+    /// URL base del gateway, sin `/mcp` (p. ej. `http://gateway:7400`).
+    url: String,
+    #[serde(default = "default_call_timeout_ms")]
+    call_timeout_ms: u64,
+    #[serde(default = "default_max_response_kib")]
+    max_response_kib: usize,
+}
+
+/// Cliente de servicio del gateway con el que el tenant llama herramientas. El secreto nunca
+/// va en el archivo: se lee de la variable de entorno nombrada.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GatewayClientSection {
+    client_id: String,
+    client_secret_env: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,6 +134,7 @@ struct TenantSection {
     capabilities: CapabilitiesSection,
     #[serde(default)]
     input: Option<InputSection>,
+    gateway_client: Option<GatewayClientSection>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,6 +152,8 @@ struct LimitValues {
     wall_ms: u64,
     output_kib: u64,
     disk_mib: u64,
+    #[serde(default = "default_tool_calls")]
+    tool_calls: u64,
 }
 
 impl From<LimitValues> for ResourceLimits {
@@ -137,6 +164,7 @@ impl From<LimitValues> for ResourceLimits {
             wall_time: Duration::from_millis(v.wall_ms),
             output_bytes: v.output_kib.saturating_mul(1 << 10),
             disk_bytes: v.disk_mib.saturating_mul(1 << 20),
+            tool_calls: v.tool_calls,
         }
     }
 }
@@ -192,6 +220,40 @@ fn default_data_dir() -> PathBuf {
 fn default_true() -> bool {
     true
 }
+fn default_tool_calls() -> u64 {
+    8
+}
+fn default_call_timeout_ms() -> u64 {
+    10_000
+}
+fn default_max_response_kib() -> usize {
+    256
+}
+
+/// Lo que la configuración toma del entorno del proceso. Separado para poder probarla sin
+/// tocar variables globales.
+pub struct ConfigEnv<'a> {
+    /// Hashes de credenciales adicionales ([`TOKEN_HASHES_ENV`]).
+    pub token_hashes: &'a [String],
+    /// Lee una variable de entorno (para los secretos de los clientes del gateway).
+    pub var: &'a dyn Fn(&str) -> Option<String>,
+}
+
+impl std::fmt::Debug for ConfigEnv<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigEnv")
+            .field("token_hashes", &self.token_hashes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConfigEnv<'_> {
+    /// Sin nada del entorno.
+    pub const EMPTY: ConfigEnv<'static> = ConfigEnv {
+        token_hashes: &[],
+        var: &|_| None,
+    };
+}
 
 // ---------- Configuración validada ----------
 
@@ -208,6 +270,8 @@ pub struct SandboxConfig {
     pub journal_fsync: bool,
     pub engine: EngineSettings,
     pub policies: StaticPolicies,
+    /// `None` si no hay `[gateway]`: entonces ningún tenant tiene herramientas.
+    pub gateway: Option<GatewaySettings>,
 }
 
 impl SandboxConfig {
@@ -223,7 +287,11 @@ impl SandboxConfig {
             .filter(|hash| !hash.is_empty())
             .map(str::to_owned)
             .collect();
-        Self::parse_with_tokens(&text, base, &from_env).map_err(|error| match error {
+        let env = ConfigEnv {
+            token_hashes: &from_env,
+            var: &|name| std::env::var(name).ok(),
+        };
+        Self::parse_with_env(&text, base, &env).map_err(|error| match error {
             ConfigError::Parse { source, .. } => ConfigError::Parse {
                 path: path.to_owned(),
                 source,
@@ -234,15 +302,12 @@ impl SandboxConfig {
 
     /// Interpreta `text`; las rutas relativas se resuelven contra `base`.
     pub fn parse(text: &str, base: &Path) -> Result<Self, ConfigError> {
-        Self::parse_with_tokens(text, base, &[])
+        Self::parse_with_env(text, base, &ConfigEnv::EMPTY)
     }
 
-    /// Como [`Self::parse`], sumando hashes de credenciales que no están en el archivo.
-    pub fn parse_with_tokens(
-        text: &str,
-        base: &Path,
-        extra_token_hashes: &[String],
-    ) -> Result<Self, ConfigError> {
+    /// Como [`Self::parse`], con lo que aporta el entorno (credenciales y secretos).
+    pub fn parse_with_env(text: &str, base: &Path, env: &ConfigEnv<'_>) -> Result<Self, ConfigError> {
+        let extra_token_hashes = env.token_hashes;
         let file: FileConfig = toml::from_str(text).map_err(|source| ConfigError::Parse {
             path: PathBuf::new(),
             source: Box::new(source),
@@ -306,14 +371,23 @@ impl SandboxConfig {
         };
 
         let mut by_tenant = BTreeMap::new();
+        let mut clients = BTreeMap::new();
         for tenant in &file.tenants {
             let id = TenantId::parse(&tenant.id).map_err(|e| invalid(e.to_string()))?;
-            let policy = tenant_policy(tenant, &engine.volumes)
-                .map_err(|e| invalid(format!("tenant '{}': {e}", tenant.id)))?;
+            let in_tenant = |e: String| invalid(format!("tenant '{}': {e}", tenant.id));
+            let policy = tenant_policy(tenant, &engine.volumes).map_err(in_tenant)?;
+            if let Some(client) = service_client(tenant, file.gateway.is_some(), env).map_err(in_tenant)? {
+                clients.insert(id.clone(), client);
+            }
             if by_tenant.insert(id, policy).is_some() {
                 return Err(invalid(format!("tenant '{}' duplicado", tenant.id)));
             }
         }
+        let gateway = file
+            .gateway
+            .as_ref()
+            .map(|section| gateway_settings(section, clients))
+            .transpose()?;
 
         Ok(Self {
             listen,
@@ -325,8 +399,68 @@ impl SandboxConfig {
             journal_fsync: file.storage.journal_fsync,
             engine,
             policies: StaticPolicies(Arc::new(by_tenant)),
+            gateway,
         })
     }
+}
+
+fn gateway_settings(
+    section: &GatewaySection,
+    clients: BTreeMap<TenantId, ServiceClient>,
+) -> Result<GatewaySettings, ConfigError> {
+    let url = section.url.trim_end_matches('/').to_owned();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(invalid(format!("gateway.url debe ser http(s): {url:?}")));
+    }
+    if url.ends_with("/mcp") {
+        return Err(invalid("gateway.url es la URL base, sin /mcp"));
+    }
+    if section.call_timeout_ms == 0 || section.max_response_kib == 0 {
+        return Err(invalid(
+            "gateway.call_timeout_ms y gateway.max_response_kib deben ser mayores que 0",
+        ));
+    }
+    Ok(GatewaySettings {
+        base_url: url,
+        call_timeout: Duration::from_millis(section.call_timeout_ms),
+        max_response_bytes: section.max_response_kib.saturating_mul(1024),
+        clients,
+    })
+}
+
+/// Cliente de servicio del tenant. Herramientas sin gateway (o sin cliente) es un error de
+/// configuración: la capacidad se concedería y fallaría en cada llamada.
+fn service_client(
+    tenant: &TenantSection,
+    gateway_configured: bool,
+    env: &ConfigEnv<'_>,
+) -> Result<Option<ServiceClient>, String> {
+    let wants_tools = !tenant.capabilities.tools.is_empty();
+    let Some(section) = &tenant.gateway_client else {
+        return if wants_tools {
+            Err("tiene herramientas permitidas pero no gateway_client".into())
+        } else {
+            Ok(None)
+        };
+    };
+    if !gateway_configured {
+        return Err("gateway_client requiere la sección [gateway]".into());
+    }
+    if section.client_id.trim().is_empty() {
+        return Err("gateway_client.client_id vacío".into());
+    }
+    let secret = (env.var)(&section.client_secret_env)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "la variable de entorno {} (secreto del cliente de servicio) no está definida",
+                section.client_secret_env
+            )
+        })?;
+    Ok(Some(ServiceClient {
+        client_id: section.client_id.clone(),
+        client_secret: Secret::new(secret),
+    }))
 }
 
 fn tenant_policy(tenant: &TenantSection, volumes: &VolumeSettings) -> Result<SandboxPolicy, String> {
@@ -468,12 +602,83 @@ capabilities = { workspace = true, random = true, env = ["LANG"], volumes = { da
 
         let anonymous = config(ACME).replace(&format!("[\"{HASH}\"]"), "[]");
         assert!(SandboxConfig::parse(&anonymous, Path::new(".")).is_err());
-        let injected =
-            SandboxConfig::parse_with_tokens(&anonymous, Path::new("."), &[HASH.to_owned()]).unwrap();
+        let hashes = [HASH.to_owned()];
+        let env = ConfigEnv {
+            token_hashes: &hashes,
+            var: &|_| None,
+        };
+        let injected = SandboxConfig::parse_with_env(&anonymous, Path::new("."), &env).unwrap();
         assert_eq!(
             injected.service_token_hashes.len(),
             1,
             "la credencial puede llegar por entorno"
         );
+    }
+
+    const TOOLS: &str = r#"
+[[tenants]]
+id = "acme"
+limits.defaults = { memory_mib = 32, fuel = 1000000, wall_ms = 1000, output_kib = 64, disk_mib = 8, tool_calls = 4 }
+limits.ceiling  = { memory_mib = 128, fuel = 9000000, wall_ms = 5000, output_kib = 256, disk_mib = 64, tool_calls = 16 }
+capabilities = { tools = ["finance.get_invoice"] }
+gateway_client = { client_id = "svc-sandbox-acme", client_secret_env = "ACME_SECRET" }
+"#;
+
+    const GATEWAY: &str = "[gateway]\nurl = \"http://gateway:7400/\"\n";
+
+    fn with_secret(name: &str) -> Option<String> {
+        (name == "ACME_SECRET").then(|| "s3cr3t".to_owned())
+    }
+
+    fn parse_env(text: &str, var: &dyn Fn(&str) -> Option<String>) -> Result<SandboxConfig, ConfigError> {
+        SandboxConfig::parse_with_env(
+            text,
+            Path::new("."),
+            &ConfigEnv {
+                token_hashes: &[],
+                var,
+            },
+        )
+    }
+
+    #[test]
+    fn tools_come_with_a_gateway_and_a_per_tenant_service_client() {
+        let loaded = parse_env(&config(&format!("{GATEWAY}{TOOLS}")), &with_secret).unwrap();
+        let gateway = loaded.gateway.unwrap();
+        assert_eq!(gateway.base_url, "http://gateway:7400");
+        let client = &gateway.clients[&TenantId::parse("acme").unwrap()];
+        assert_eq!(client.client_id, "svc-sandbox-acme");
+        assert!(!format!("{client:?}").contains("s3cr3t"));
+
+        let policy = loaded.policies.0[&TenantId::parse("acme").unwrap()].clone();
+        assert_eq!(policy.limits().defaults().tool_calls, 4);
+        assert_eq!(policy.tools_allowed().len(), 1);
+    }
+
+    #[test]
+    fn tools_without_a_way_out_are_a_configuration_error() {
+        let no_gateway = parse_env(&config(TOOLS), &with_secret).unwrap_err();
+        assert!(no_gateway.to_string().contains("[gateway]"), "{no_gateway}");
+
+        let no_client = TOOLS.replace(
+            "gateway_client = { client_id = \"svc-sandbox-acme\", client_secret_env = \"ACME_SECRET\" }",
+            "",
+        );
+        let error = parse_env(&config(&format!("{GATEWAY}{no_client}")), &with_secret).unwrap_err();
+        assert!(error.to_string().contains("gateway_client"), "{error}");
+
+        let error = parse_env(&config(&format!("{GATEWAY}{TOOLS}")), &|_| None).unwrap_err();
+        assert!(error.to_string().contains("ACME_SECRET"), "{error}");
+
+        let with_mcp = GATEWAY.replace("7400/", "7400/mcp");
+        assert!(parse_env(&config(&format!("{with_mcp}{TOOLS}")), &with_secret).is_err());
+    }
+
+    #[test]
+    fn the_tool_call_limit_defaults_when_omitted() {
+        let loaded = SandboxConfig::parse(&config(ACME), Path::new(".")).unwrap();
+        let policy = loaded.policies.0[&TenantId::parse("acme").unwrap()].clone();
+        assert_eq!(policy.limits().defaults().tool_calls, 8);
+        assert!(loaded.gateway.is_none());
     }
 }

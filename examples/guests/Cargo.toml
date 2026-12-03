@@ -6,6 +6,10 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[dependencies]
+# Solo para el ejemplo de herramientas (JSON de los resultados MCP).
+serde_json = "1.0.154"
+
 [workspace]
 
 [profile.release]

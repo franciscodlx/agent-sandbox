@@ -1,7 +1,8 @@
 //! Bitácora de auditoría en JSON Lines (una línea por evento, solo anexar).
 //!
-//! Registra quién, qué módulo, con qué autorización y cómo terminó. **Nunca** contenido:
-//! ni valores de variables de entorno, ni argumentos, ni stdin/stdout, ni archivos.
+//! Registra quién, qué módulo, con qué autorización, qué herramientas llamó y cómo terminó.
+//! **Nunca** contenido: ni valores de variables de entorno, ni argumentos (del programa o de
+//! las herramientas), ni stdin/stdout, ni archivos, ni respuestas de herramientas.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -76,7 +77,9 @@ pub(crate) fn to_json(entry: &JournalEntry) -> Value {
         JournalEntry::ModuleStored { correlation, .. }
         | JournalEntry::Denied { correlation, .. }
         | JournalEntry::Started { correlation, .. }
-        | JournalEntry::Finished { correlation, .. } => correlation.as_ref().map(CorrelationId::as_str),
+        | JournalEntry::Finished { correlation, .. }
+        | JournalEntry::ToolRequested { correlation, .. }
+        | JournalEntry::ToolCompleted { correlation, .. } => correlation.as_ref().map(CorrelationId::as_str),
     };
     let mut value = match entry {
         JournalEntry::ModuleStored {
@@ -125,6 +128,42 @@ pub(crate) fn to_json(entry: &JournalEntry) -> Value {
                 Err(error) => engine_error_json(error),
             },
         }),
+        JournalEntry::ToolRequested {
+            id,
+            principal,
+            sequence,
+            tool,
+            granted,
+            ..
+        } => json!({
+            "event": "tool_requested",
+            "execution_id": id.as_str(),
+            "who": who(principal),
+            "sequence": sequence,
+            "tool": tool.as_str(),
+            "granted": granted,
+        }),
+        JournalEntry::ToolCompleted {
+            id,
+            principal,
+            sequence,
+            tool,
+            status,
+            response_bytes,
+            elapsed,
+            detail,
+            ..
+        } => json!({
+            "event": "tool_completed",
+            "execution_id": id.as_str(),
+            "who": who(principal),
+            "sequence": sequence,
+            "tool": tool.as_str(),
+            "status": status.as_str(),
+            "response_bytes": response_bytes,
+            "elapsed_ms": u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            "detail": detail,
+        }),
     };
     value["at_ms"] = json!(now_ms());
     value["correlation_id"] = json!(correlation);
@@ -142,6 +181,7 @@ pub(crate) fn authorization_json(authorization: &Authorization) -> Value {
             "wall_time_ms": limits.get(LimitKind::WallTime),
             "output_bytes": limits.output_bytes,
             "disk_bytes": limits.disk_bytes,
+            "tool_calls": limits.tool_calls,
         },
         "mounts": grant.mounts().iter().map(|m| json!({
             "volume": m.volume.as_str(), "path": m.guest.as_str(), "access": m.access.to_string(),
@@ -164,6 +204,7 @@ fn outcome_json(outcome: &ExecutionOutcome) -> Value {
         "fuel_consumed": outcome.usage.fuel_consumed,
         "peak_memory_bytes": outcome.usage.peak_memory_bytes,
         "wall_time_ms": u64::try_from(outcome.usage.wall_time.as_millis()).unwrap_or(u64::MAX),
+        "tool_calls": outcome.usage.tool_calls,
     })
 }
 
@@ -208,6 +249,7 @@ mod tests {
             wall_time: Duration::from_secs(1),
             output_bytes: 1,
             disk_bytes: 1,
+            tool_calls: 8,
         };
         let policy =
             SandboxPolicy::deny_all(LimitPolicy::new(limits, limits).unwrap()).allow_env(token.clone());

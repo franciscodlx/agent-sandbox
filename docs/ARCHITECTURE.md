@@ -8,6 +8,7 @@ agente ──MCP──▶ MCP Gateway ──MCP (Streamable HTTP)──▶ agent
                  auditoría, cuotas)                    │                     │ volúmenes, env, reloj,
                        ▲                               │                     │ aleatoriedad, herramientas
                        └──── herramientas MCP ◀────────┴─────────────────────┘ (vuelven por el gateway)
+                             client_credentials del tenant · X-Request-Id <ejecución>.t<n>   (ADR 0009)
 ```
 
 El sandbox es un **upstream** más del MCP Gateway (ADR 0008): recibe la identidad del usuario en
@@ -20,6 +21,7 @@ bitácora lleva el `requestId` del gateway como `correlation_id`.
 | Gateway | quién puede llamar qué herramienta (OAuth, rol `sandbox-user`, aprobación, cuotas) | `[forbidden]` |
 | Sandbox | qué puede hacer esa llamada (capacidades y límites del tenant) | `policy_denied` |
 | Wasmtime | lo que el módulo hace de verdad (memoria, combustible, tiempo, disco, sin red) | `termination` |
+| Sandbox → gateway | cada herramienta que pide el módulo (concesión, presupuesto) y luego el rol del cliente de servicio | `denied` / `tool_error` al invitado |
 
 ## Capas (ADR 0001)
 
@@ -35,19 +37,22 @@ crates/
 │   ├── files.rs            FileSet (Debug sin contenido)
 │   └── outcome.rs          Termination, Trap, BoundedBuffer, Artifacts, ResourceUsage
 ├── sandbox-application/    casos de uso + puertos
-│   ├── ports.rs            WasmEngine, ModuleRepository, PolicyRepository, ExecutionJournal, IdGenerator
+│   ├── ports.rs            WasmEngine, ModuleRepository, PolicyRepository, ExecutionJournal, IdGenerator, ToolGateway
+│   ├── tools.rs            ToolSession: presupuesto → forma → concesión → ToolRequested → gateway → ToolCompleted
 │   ├── upload_module.rs    tamaño → validación del binario → almacén → auditoría
-│   ├── run_in_sandbox.rs   política → módulo → Started → motor → Finished
+│   ├── run_in_sandbox.rs   política → módulo → Started → motor (con ToolSession) → Finished
 │   └── describe_policy.rs  qué puede pedir el tenant
 ├── sandbox-infrastructure/ adaptadores
 │   ├── config.rs           TOML validado (deny_unknown_fields) → SandboxConfig + StaticPolicies (ADR 0007)
-│   ├── adapters/           FsModuleRepository (sha256, atómico), JsonlJournal (sin contenido), UuidIds
+│   ├── adapters/           FsModuleRepository (sha256, atómico), JsonlJournal (sin contenido), UuidIds,
+│   │                       McpGatewayTools (client_credentials por tenant, tools/call, ADR 0009)
 │   └── wasm/               WasmtimeEngine (implementa WasmEngine, ADR 0005)
         ├── engine.rs       compilar (lista blanca + instrumentación), Store por ejecución, clasificación
         ├── instrument.rs   reescritura del módulo: shims alrededor de escrituras WASI (ADR 0006)
         ├── disk_quota.rs   agent_sandbox::{admit_write, verify_disk, fd_replaced}: cuota antes de escribir
+        ├── tools.rs        ABI del invitado agent_sandbox_tools::{call, read_result} → ToolSession
         ├── filesystem.rs   volúmenes del tenant, espacio de trabajo efímero, medición, artefactos
-        ├── state.rs        GuestState: WASI + limitador + presupuesto de disco de UNA ejecución
+        ├── state.rs        GuestState: WASI + limitador + disco + sesión de herramientas de UNA ejecución
         ├── limiter.rs      ResourceLimiter: memoria (interrumpe), tablas, una instancia
         ├── output.rs       stdout/stderr acotados que nunca fallan (BoundedBuffer)
         ├── clock.rs        reloj virtual determinista
@@ -78,17 +83,18 @@ POST /mcp  Authorization: Bearer <credencial del gateway>
 
 ```
 WasmtimeEngine::execute(Job)
-  1. capacidades no entregables aún (herramientas) → CapabilityUnavailable
-  2. analizar · importaciones ⊆ WASI p1 · instrumentar escrituras · compilar · exporta _start
+  1. (volúmenes sin raíz configurada → CapabilityUnavailable)
+  2. analizar · importaciones ⊆ WASI p1 + agent_sandbox_tools · instrumentar escrituras · compilar · exporta _start
   3. sistema de archivos (spawn_blocking): espacio de trabajo con archivos de entrada (fd 3),
      volúmenes del tenant <raíz>/tenant-<hex> en el orden pedido; línea base de disco
   4. WasiCtx: args, stdin, stdout/stderr acotados, solo env concedido, preaperturas concedidas,
      reloj virtual y azar con semilla salvo capacidad; sin red
-  5. Store nuevo: limitador de memoria, combustible, presupuesto de disco, deadline
+  5. Store nuevo: limitador de memoria, combustible, presupuesto de disco, sesión de herramientas, deadline
   6. select! { invitado · deadline (esperas en el host) · vigilancia de disco (entradas) }
        └ invitado: instantiate_async + _start.call_async
            ← épocas: cede cada tick, Interrupt al deadline
            ← shims: admit_write antes de cada escritura a archivo, verify_disk tras agrandar
+           ← agent_sandbox_tools::call → ToolSession → gateway (la espera cuenta en el tiempo real)
   7. clasificar: I32Exit → Exited · memoria → Memory · DiskQuotaExceeded → Disk ·
      OutOfFuel → Fuel · Interrupt/timeout → WallTime · trap → Trapped
   8. medición final, artefactos (nuevos/modificados, dentro del límite de salida), borrar espacio de trabajo
@@ -111,6 +117,10 @@ WasmtimeEngine::execute(Job)
 | Nada se ejecuta sin credencial de servicio e identidad | `auth.rs` + `identity.rs` (ADR 0007) |
 | La bitácora no guarda contenido | `JsonlJournal` + test con secretos |
 | Un error de tipeo en la configuración no cambia permisos | `deny_unknown_fields` + test |
+| Una herramienta sale solo si la política la permite **y** el run la pidió | `ToolSession` + `Grant` + tests |
+| Ninguna llamada a herramienta sin auditoría previa | `ToolRequested` antes del gateway + test |
+| Un módulo no puede sondear herramientas en bucle | Todo intento cuenta contra `limits.tool_calls` |
+| El secreto del cliente de servicio no llega al invitado ni a la bitácora | Vive en el adaptador (`Secret`, `Debug` oculto); el invitado solo ve resultados |
 
 ## Decisiones
 
@@ -122,3 +132,4 @@ WasmtimeEngine::execute(Job)
 - [ADR 0006](adr/0006-volumenes-espacio-de-trabajo-y-cuota-de-disco.md) — Volúmenes, espacio de trabajo efímero y cuota de disco instrumentada.
 - [ADR 0007](adr/0007-servidor-mcp-y-confianza-con-el-gateway.md) — Servidor MCP sin sesión, confianza delegada en el gateway, configuración y bitácora.
 - [ADR 0008](adr/0008-integracion-con-el-mcp-gateway.md) — Integración con el gateway: topología, secretos en Vault, riesgo, auditoría cruzada.
+- [ADR 0009](adr/0009-herramientas-desde-el-invitado.md) — Herramientas desde el invitado: ABI `agent_sandbox_tools`, `ToolSession`, cliente de servicio por tenant (sin delegación del usuario aún).

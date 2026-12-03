@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sandbox_application::ports::{Job, WasmEngine};
+use sandbox_application::tools::ToolSession;
 use sandbox_domain::{
     ABSOLUTE_MAX, Access, CapabilityRequest, EnvName, EnvValue, ExecutionId, ExecutionRequest, FileSet,
     GuestPath, LimitKind, LimitPolicy, LimitRequest, ModuleDigest, Mount, Principal, RelativePath,
@@ -144,6 +145,7 @@ fn policy_for(request: &ExecutionRequest) -> Result<SandboxPolicy, String> {
         wall_time: Duration::from_secs(2),
         output_bytes: 64 * 1024,
         disk_bytes: 64 << 20,
+        tool_calls: 8,
     };
     let mut policy = SandboxPolicy::deny_all(LimitPolicy::new(defaults, ABSOLUTE_MAX).map_err(text)?);
     for name in request.capabilities.env.keys() {
@@ -207,8 +209,11 @@ async fn run(cli: Cli) -> Result<Termination, String> {
     );
 
     let request = cli.request;
+    let execution_id = ExecutionId::parse("cli").map_err(text)?;
+    // Sin gateway: aquí toda llamada a herramientas es `denied` (el servidor sí las conecta).
+    let tools = ToolSession::offline(request.principal.clone(), execution_id.clone());
     let job = Job {
-        execution_id: ExecutionId::parse("cli").map_err(text)?,
+        execution_id,
         tenant: request.principal.tenant,
         digest: request.module,
         module,
@@ -216,6 +221,7 @@ async fn run(cli: Cli) -> Result<Termination, String> {
         stdin: request.stdin,
         files: request.files,
         authorization,
+        tools,
     };
     let outcome = engine.execute(job).await.map_err(text)?;
 

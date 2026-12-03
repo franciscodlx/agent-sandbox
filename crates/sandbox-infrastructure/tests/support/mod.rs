@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sandbox_application::ports::Job;
+use sandbox_application::tools::ToolSession;
 use sandbox_domain::{
     Access, CapabilityRequest, EnvName, ExecutionId, ExecutionRequest, FileSet, LimitPolicy, LimitRequest,
     ModuleDigest, Principal, ResourceLimits, SandboxPolicy, Subject, TenantId, ToolName, VolumeName,
@@ -20,6 +21,7 @@ pub fn policy() -> SandboxPolicy {
         wall_time: Duration::from_secs(5),
         output_bytes: 64 * 1024,
         disk_bytes: 8 * MIB,
+        tool_calls: 8,
     };
     let ceiling = ResourceLimits {
         fuel: u64::MAX / 2,
@@ -57,8 +59,10 @@ pub fn job_for(tenant: &str, module: Arc<[u8]>, configure: impl FnOnce(&mut Exec
         limits: LimitRequest::default(),
     };
     configure(&mut request);
+    let execution_id = ExecutionId::parse("test").unwrap();
     Job {
-        execution_id: ExecutionId::parse("test").unwrap(),
+        tools: ToolSession::offline(request.principal.clone(), execution_id.clone()),
+        execution_id,
         tenant: request.principal.tenant.clone(),
         digest: request.module.clone(),
         module,

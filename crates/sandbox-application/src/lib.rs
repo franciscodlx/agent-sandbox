@@ -5,6 +5,7 @@
 mod describe_policy;
 pub mod ports;
 mod run_in_sandbox;
+pub mod tools;
 mod upload_module;
 
 pub use describe_policy::{DescribeError, DescribePolicy};

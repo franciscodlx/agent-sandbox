@@ -131,7 +131,10 @@ pub struct ResourceUsage {
     /// una cota inferior (el motor puede no haber sincronizado el contador; ADR 0005).
     pub fuel_consumed: u64,
     pub peak_memory_bytes: u64,
+    /// Incluye la espera de las herramientas: cuentan contra el límite de tiempo real.
     pub wall_time: Duration,
+    /// Llamadas a herramientas que el host atendió (concedidas o no).
+    pub tool_calls: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

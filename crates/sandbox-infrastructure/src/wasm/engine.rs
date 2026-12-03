@@ -11,8 +11,10 @@ use async_trait::async_trait;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use sandbox_application::ports::{EngineError, Job, ModuleRejected, WasmEngine};
+use sandbox_application::tools::ToolSession;
 use sandbox_domain::{
-    Artifacts, ExecutionOutcome, FileSet, Grant, LimitKind, ResourceLimits, ResourceUsage, Termination, Trap,
+    Artifacts, ExecutionId, ExecutionOutcome, FileSet, LimitKind, Principal, ResourceLimits, ResourceUsage,
+    Subject, TenantId, Termination, Trap,
 };
 use wasmtime::{AsContext, Config, Engine, ExternType, Linker, Module, Store, UpdateDeadline};
 use wasmtime_wasi::p1::WasiP1Ctx;
@@ -27,6 +29,7 @@ use super::limiter::{GuestStats, MemoryLimiter};
 use super::output::CappedPipe;
 use super::state::GuestState;
 use super::ticker::EpochTicker;
+use super::tools;
 
 /// Función de entrada de un módulo WASI "comando".
 const ENTRYPOINT: &str = "_start";
@@ -65,10 +68,11 @@ pub struct WasmtimeEngine {
 
 struct Inner {
     engine: Engine,
-    /// WASI p1 + las funciones de contabilidad que llaman los shims de la instrumentación.
+    /// WASI p1 + herramientas + las funciones de contabilidad que llaman los shims de la
+    /// instrumentación.
     linker: Linker<GuestState>,
-    /// `(módulo, nombre)` de cada función que un módulo **puede importar**: solo WASI. Las de
-    /// contabilidad las añade la instrumentación, nunca el autor del módulo.
+    /// `(módulo, nombre)` de cada función que un módulo **puede importar**: WASI y
+    /// `agent_sandbox_tools`. Las de contabilidad las añade la instrumentación, nunca el autor.
     supported_imports: BTreeSet<(String, String)>,
     settings: EngineSettings,
     _ticker: EpochTicker,
@@ -94,6 +98,7 @@ impl WasmtimeEngine {
         let mut linker = Linker::new(&engine);
         wasmtime_wasi::p1::add_to_linker_async(&mut linker, |state: &mut GuestState| &mut state.wasi)
             .map_err(internal)?;
+        tools::install(&mut linker).map_err(internal)?;
         let supported_imports = {
             let mut probe = Store::new(&engine, GuestState::probe());
             linker
@@ -137,6 +142,8 @@ impl GuestState {
             wasi: WasiCtxBuilder::new().build_p1(),
             limiter: MemoryLimiter::new(0, 0, GuestStats::new(0)),
             disk: DiskBudget::unlimited(),
+            tools: ToolSession::offline(probe_principal(), probe_execution()),
+            pending_tool_result: None,
         }
     }
 }
@@ -170,7 +177,6 @@ impl Inner {
 
     async fn run(&self, job: Job) -> Result<ExecutionOutcome, EngineError> {
         let limits = job.authorization.limits();
-        ensure_deliverable(job.authorization.grant())?;
         let module = self.compile(&job.module)?;
         let fs = self.prepare_fs(&job).await?;
 
@@ -191,6 +197,8 @@ impl Inner {
                 limits.disk_bytes,
                 self.settings.volumes.max_entries,
             ),
+            tools: job.tools.clone(),
+            pending_tool_result: None,
         };
 
         let mut store = Store::new(&self.engine, guest_state);
@@ -247,6 +255,7 @@ impl Inner {
                 fuel_consumed: limits.fuel.saturating_sub(stats.fuel_left()),
                 peak_memory_bytes: stats.peak_memory(),
                 wall_time,
+                tool_calls: job.tools.attempts(),
             },
         })
     }
@@ -379,14 +388,18 @@ fn exceeds(usage: DiskUsage, baseline: u64, limit: u64, settings: &VolumeSetting
     usage.entries > settings.max_entries || usage.bytes.saturating_sub(baseline) > limit
 }
 
-/// Capacidades que este motor aún no entrega: herramientas (iteración 6).
-fn ensure_deliverable(grant: &Grant) -> Result<(), EngineError> {
-    if let Some(tool) = grant.tools().first() {
-        return Err(EngineError::CapabilityUnavailable(format!(
-            "herramienta '{tool}'"
-        )));
+/// Identidad de relleno para enumerar las importaciones del linker (nunca ejecuta nada).
+#[allow(clippy::unwrap_used)] // literales válidos por construcción
+fn probe_principal() -> Principal {
+    Principal {
+        tenant: TenantId::parse("probe").unwrap(),
+        subject: Subject::parse("probe").unwrap(),
     }
-    Ok(())
+}
+
+#[allow(clippy::unwrap_used)]
+fn probe_execution() -> ExecutionId {
+    ExecutionId::parse("probe").unwrap()
 }
 
 /// Traduce un error de Wasmtime a cómo terminó el invitado. `None` = no es culpa del invitado.

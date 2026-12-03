@@ -97,6 +97,7 @@ async fn serve(path: &Path, listen: Option<SocketAddr>) -> Result<(), String> {
         addr = %config.listen,
         path = MCP_PATH,
         tenants = config.policies.tenants().len(),
+        gateway = config.gateway.as_ref().map(|g| g.base_url.as_str()),
         "agent-sandbox escuchando"
     );
     axum::serve(listener, app)
@@ -168,6 +169,19 @@ async fn main() -> ExitCode {
             );
             for tenant in loaded.policies.tenants() {
                 println!("  - {tenant}");
+            }
+            match &loaded.gateway {
+                Some(gateway) => println!(
+                    "  herramientas vía {} (clientes de servicio: {})",
+                    gateway.base_url,
+                    gateway
+                        .clients
+                        .keys()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                None => println!("  sin [gateway]: ninguna herramienta disponible"),
             }
         }),
         Command::Healthcheck { listen } => healthcheck(listen),

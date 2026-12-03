@@ -188,13 +188,17 @@ async fn policy_denials_list_every_violation_with_a_stable_code() {
     let server = Server::start().await;
     let module = server.upload("acme", SPIN).await;
     let result = server
-        .call("acme", "run", json!({ "module": module, "limits": { "memory_mib": 999 }, "capabilities": { "wall_clock": true, "random": true } }))
+        .call("acme", "run", json!({ "module": module, "limits": { "memory_mib": 999 }, "capabilities": { "wall_clock": true, "random": true, "tools": ["finance.approve_payment"] } }))
         .await;
 
     assert_eq!(result["isError"], true);
     let error = &result["structuredContent"]["error"];
     assert_eq!(error["code"], "policy_denied");
-    assert_eq!(error["details"].as_array().unwrap().len(), 3, "{error}");
+    assert_eq!(error["details"].as_array().unwrap().len(), 4, "{error}");
+    assert!(
+        error["details"].to_string().contains("finance.approve_payment"),
+        "una herramienta no permitida se nombra: {error}"
+    );
 }
 
 #[tokio::test]

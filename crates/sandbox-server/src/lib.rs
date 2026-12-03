@@ -9,8 +9,11 @@ use axum::Router;
 use axum::routing::get;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
+use sandbox_application::ports::{ToolGateway, ToolGatewayError, ToolInvocation, ToolReply};
 use sandbox_application::{DescribePolicy, RunInSandbox, UploadModule};
-use sandbox_infrastructure::{FsModuleRepository, JsonlJournal, SandboxConfig, UuidIds, WasmtimeEngine};
+use sandbox_infrastructure::{
+    FsModuleRepository, JsonlJournal, McpGatewayTools, SandboxConfig, UuidIds, WasmtimeEngine,
+};
 
 use crate::auth::{ServiceTokens, require_service_token};
 use crate::mcp::{SandboxTools, Services};
@@ -24,6 +27,22 @@ pub enum BootstrapError {
     Engine(String),
     #[error("bitácora: {0}")]
     Journal(#[from] std::io::Error),
+    #[error("gateway: {0}")]
+    Gateway(String),
+}
+
+/// Sin `[gateway]` ningún tenant tiene herramientas (la configuración lo garantiza): si aun
+/// así llegara una llamada, no sale.
+#[derive(Debug)]
+struct NoGateway;
+
+#[async_trait::async_trait]
+impl ToolGateway for NoGateway {
+    async fn call(&self, _: &ToolInvocation) -> Result<ToolReply, ToolGatewayError> {
+        Err(ToolGatewayError::Unavailable(
+            "no hay [gateway] configurado".into(),
+        ))
+    }
 }
 
 /// Ajustes HTTP del endpoint MCP.
@@ -41,6 +60,12 @@ pub async fn services(config: &SandboxConfig) -> Result<Services, BootstrapError
         WasmtimeEngine::new(config.engine.clone()).map_err(|e| BootstrapError::Engine(e.to_string()))?,
     );
     let journal = Arc::new(JsonlJournal::open(&config.journal_path, config.journal_fsync).await?);
+    let tools: Arc<dyn ToolGateway> = match &config.gateway {
+        Some(settings) => Arc::new(
+            McpGatewayTools::new(settings.clone()).map_err(|e| BootstrapError::Gateway(e.to_string()))?,
+        ),
+        None => Arc::new(NoGateway),
+    };
     Ok(Services {
         upload: UploadModule::new(
             policies.clone(),
@@ -49,7 +74,14 @@ pub async fn services(config: &SandboxConfig) -> Result<Services, BootstrapError
             journal.clone(),
             config.max_module_bytes,
         ),
-        run: RunInSandbox::new(policies.clone(), modules, engine, journal, Arc::new(UuidIds)),
+        run: RunInSandbox::new(
+            policies.clone(),
+            modules,
+            engine,
+            journal,
+            Arc::new(UuidIds),
+            tools,
+        ),
         describe: DescribePolicy::new(policies),
     })
 }
