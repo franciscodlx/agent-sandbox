@@ -2,7 +2,7 @@
 # contra la carpeta de este archivo. Valida con: agent-sandbox check-config --config <ruta>
 
 [server]
-listen = "127.0.0.1:7700"
+listen = "127.0.0.1:7780"
 # Cabecera Host aceptada (protección contra DNS rebinding). En Docker, añade el nombre del servicio.
 allowed_hosts = ["localhost", "127.0.0.1"]
 max_module_kib = 8192

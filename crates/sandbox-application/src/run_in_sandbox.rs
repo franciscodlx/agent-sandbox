@@ -72,6 +72,7 @@ impl RunInSandbox {
     /// Invariante: no hay ejecución sin un `Started` registrado antes y sin un `Finished` después.
     pub async fn run(&self, request: ExecutionRequest) -> Result<ExecutionReport, RunError> {
         let principal = request.principal.clone();
+        let correlation = request.correlation.clone();
         let policy = self
             .policies
             .policy_for(&principal.tenant)
@@ -83,6 +84,7 @@ impl RunInSandbox {
             Err(violations) => {
                 self.journal
                     .record(JournalEntry::Denied {
+                        correlation,
                         principal,
                         digest: request.module,
                         violations: violations.clone(),
@@ -101,6 +103,7 @@ impl RunInSandbox {
         let id = self.ids.execution_id();
         self.journal
             .record(JournalEntry::Started {
+                correlation: correlation.clone(),
                 id: id.clone(),
                 principal: principal.clone(),
                 digest: request.module.clone(),
@@ -124,6 +127,7 @@ impl RunInSandbox {
 
         self.journal
             .record(JournalEntry::Finished {
+                correlation,
                 id: id.clone(),
                 principal,
                 result: result.clone(),

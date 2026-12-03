@@ -4,7 +4,7 @@
 #   docker compose up -d --build && scripts/demo-mcp.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-URL=${SANDBOX_URL:-http://localhost:7700/mcp}
+URL=${SANDBOX_URL:-http://localhost:7780/mcp}
 TOKEN=${SANDBOX_TOKEN:-sbx_dev_solo_para_desarrollo_local_no_usar_en_prod}
 TENANT=${TENANT:-acme}
 G=examples/guests/target/wasm32-wasip1/release

@@ -22,7 +22,7 @@ async fn valid_module_is_stored_under_its_tenant_and_audited() {
     let world = world();
     let digest = world
         .uploader(1024)
-        .upload(&principal("acme"), Arc::from(WASM))
+        .upload(&principal("acme"), None, Arc::from(WASM))
         .await
         .unwrap();
 
@@ -43,7 +43,7 @@ async fn valid_module_is_stored_under_its_tenant_and_audited() {
 async fn oversized_module_is_rejected_before_validation() {
     let error = world()
         .uploader(4)
-        .upload(&principal("acme"), Arc::from(WASM))
+        .upload(&principal("acme"), None, Arc::from(WASM))
         .await
         .unwrap_err();
     assert_eq!(
@@ -60,7 +60,7 @@ async fn invalid_binaries_are_never_stored() {
     let world = world();
     let error = world
         .uploader(1024)
-        .upload(&principal("acme"), Arc::from(&b"#!/bin/sh"[..]))
+        .upload(&principal("acme"), None, Arc::from(&b"#!/bin/sh"[..]))
         .await
         .unwrap_err();
 
@@ -76,7 +76,7 @@ async fn invalid_binaries_are_never_stored() {
 async fn unknown_tenant_cannot_upload() {
     let error = world()
         .uploader(1024)
-        .upload(&principal("intruso"), Arc::from(WASM))
+        .upload(&principal("intruso"), None, Arc::from(WASM))
         .await
         .unwrap_err();
     assert_eq!(error, UploadError::NoPolicy);

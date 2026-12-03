@@ -15,6 +15,8 @@ use sandbox_domain::{
     ResourceLimits, SandboxPolicy, Termination, VolumeName,
 };
 use schemars::JsonSchema;
+
+use super::identity::Caller;
 use serde::{Deserialize, Serialize};
 
 // ---------- Entrada ----------
@@ -121,7 +123,7 @@ const PROGRAM_NAME: &str = "module.wasm";
 
 impl RunInput {
     /// Traduce y valida. Devuelve **todos** los problemas, no solo el primero.
-    pub fn into_request(self, principal: Principal) -> Result<ExecutionRequest, Vec<String>> {
+    pub fn into_request(self, caller: Caller) -> Result<ExecutionRequest, Vec<String>> {
         let mut errors = Vec::new();
         let mut check = |result: Result<(), String>| {
             if let Err(error) = result {
@@ -200,7 +202,8 @@ impl RunInput {
             }
         };
         Ok(ExecutionRequest {
-            principal,
+            principal: caller.principal,
+            correlation: caller.correlation,
             module,
             args,
             stdin,
@@ -499,7 +502,10 @@ mod tests {
                               "env": { "LANG": "es_MX" }, "random": true },
             "limits": { "memory_mib": 32, "wall_ms": 1500 }
         }))
-        .into_request(principal())
+        .into_request(Caller {
+            principal: principal(),
+            correlation: None,
+        })
         .unwrap();
 
         assert_eq!(request.args, ["module.wasm", "--top", "3"]);
@@ -521,7 +527,10 @@ mod tests {
             "files": [{ "path": "../fuera", "content": "x" }],
             "capabilities": { "workspace": "relativa", "env": { "1MAL": "x" } }
         }))
-        .into_request(principal())
+        .into_request(Caller {
+            principal: principal(),
+            correlation: None,
+        })
         .unwrap_err();
         assert_eq!(errors.len(), 4, "{errors:#?}");
     }

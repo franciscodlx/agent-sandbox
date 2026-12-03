@@ -1,0 +1,34 @@
+# Sandbox detrás del MCP Gateway (ADR 0008). Los ids de tenant son los internos del gateway
+# (`tnt_acme`), que es lo que llega en `_meta["io.mcp-gateway/identity"].tenantId`.
+#
+# La credencial de servicio NO está aquí: up.sh genera una y pasa su hash por
+# SANDBOX_SERVICE_TOKEN_SHA256; el gateway la lee de Vault.
+
+[server]
+listen = "0.0.0.0:7700"
+# El gateway llama a http://agent-sandbox:7700/mcp dentro de la red del compose.
+allowed_hosts = ["agent-sandbox", "localhost", "127.0.0.1"]
+# El /mcp del gateway admite cuerpos de 1 MB: módulos de hasta ~750 KB en base64.
+max_module_kib = 768
+
+[storage]
+data_dir = "/var/lib/agent-sandbox"
+
+[engine.volumes]
+poemas = "/srv/volumes/poemas"
+
+[[tenants]]
+id = "tnt_acme"
+limits.defaults = { memory_mib = 64,  fuel = 1_000_000_000,  wall_ms = 2_000,  output_kib = 64,  disk_mib = 16 }
+limits.ceiling  = { memory_mib = 256, fuel = 20_000_000_000, wall_ms = 10_000, output_kib = 256, disk_mib = 64 }
+[tenants.capabilities]
+workspace = true
+random = true
+env = ["LANG", "TZ"]
+volumes = { poemas = "ro" }
+
+# globex existe en el gateway pero aquí solo puede cómputo puro con límites estrechos.
+[[tenants]]
+id = "tnt_globex"
+limits.defaults = { memory_mib = 16, fuel = 100_000_000, wall_ms = 500,   output_kib = 16, disk_mib = 1 }
+limits.ceiling  = { memory_mib = 32, fuel = 500_000_000, wall_ms = 1_000, output_kib = 32, disk_mib = 1 }

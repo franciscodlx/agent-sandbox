@@ -10,9 +10,10 @@ límites de CPU/memoria y conexión al MCP Gateway (`../mcp-gateway`). Docs: `RE
 - Sin Rust en el host: `scripts/cargo.sh <args>` (cargo en Docker, imagen `docker/dev.Dockerfile`). Con Rust local usa cargo directo.
 - Verde antes de terminar: `scripts/check.sh` (fmt --check + clippy `-D warnings` + tests).
 - Invitados de ejemplo (Rust → `wasm32-wasip1`, fuera del workspace): `scripts/build-guests.sh`; recorridos: `scripts/demo-engine.sh`, `scripts/demo-volumes.sh` (datos en `.demo/`, ignorado); un módulo suelto: `scripts/cargo.sh run -q -p sandbox-infrastructure --example run -- <.wasm|.wat> [--fuel N --memory-mib N --wall-ms N --env K=V --clock --random --stdin T] [-- args]`.
-- Servidor: `docker compose up -d --build` (`:7700`, config `config/sandbox.docker.toml`) + `scripts/demo-mcp.sh`. Sin compose: `DOCKER_ARGS="-p 7700:7700" scripts/cargo.sh run -q -p sandbox-server -- serve --config config/sandbox.example.toml --listen 0.0.0.0:7700` (datos en `.data/`, ignorado).
+- Servidor: `docker compose up -d --build` (host `127.0.0.1:7780` → contenedor 7700, config `config/sandbox.docker.toml`) + `scripts/demo-mcp.sh`. Sin compose: `DOCKER_ARGS="-p 127.0.0.1:7780:7780" scripts/cargo.sh run -q -p sandbox-server -- serve --config config/sandbox.example.toml --listen 0.0.0.0:7780` (datos en `.data/`, ignorado).
+- Con el gateway (ADR 0008): `integration/gateway/up.sh` (idempotente; necesita `../mcp-gateway` con sus llaves), `demo.sh`, `down.sh`. No modificar el repo del gateway desde aquí: se integra por su API de admin y su compose se incluye tal cual. Los tenants son los ids internos del gateway (`tnt_acme`).
 - `agent-sandbox check-config --config <ruta>` · `agent-sandbox token generate` · `token hash` (stdin). Credencial de desarrollo: comentada en `config/sandbox.example.toml`; nunca una real en git.
-- Puerto 7700 (MCP).
+- Puertos: 7780 en el host (7700 lo ocupa `~/Dev/muse/muse-council`); 7700 dentro del contenedor. Detrás del gateway el sandbox no se publica.
 
 ## Reglas
 
@@ -34,4 +35,5 @@ límites de CPU/memoria y conexión al MCP Gateway (`../mcp-gateway`). Docs: `RE
 - Cada decisión de arquitectura nueva: ADR en `docs/adr/` (plantilla `0000-plantilla.md`) y enlace en `docs/ARCHITECTURE.md`.
 - MCP (ADR 0007): fallos de negocio = `isError` con código estable de `mcp/errors.rs` (añadir código nuevo ahí y en el ADR); errores internos sin detalle al agente. Entradas y config con `deny_unknown_fields`. La identidad solo de `_meta` y solo tras `auth.rs`.
 - Tests del servidor con `tower::oneshot` sobre `router()` (sin red); flujo real con `scripts/demo-mcp.sh`.
+- La correlación (`requestId` del gateway → `correlation_id`) debe llegar a todo evento nuevo de `JournalEntry`.
 - Prosa y comentarios en español; identificadores en inglés.

@@ -17,7 +17,7 @@ pub use capability::{
     Access, CapabilityRequest, EnvName, EnvValue, Grant, GuestPath, InvalidCapability, Mount, RelativePath,
     ToolName, VolumeName,
 };
-pub use execution::{ExecutionId, ExecutionRequest};
+pub use execution::{CorrelationId, ExecutionId, ExecutionRequest};
 pub use files::FileSet;
 pub use identity::{InvalidIdentifier, Principal, Subject, TenantId};
 pub use limits::{ABSOLUTE_MAX, InvalidLimitPolicy, LimitKind, LimitPolicy, LimitRequest, ResourceLimits};

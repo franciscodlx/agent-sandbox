@@ -10,5 +10,5 @@ mod paths;
 pub mod wasm;
 
 pub use adapters::{FsModuleRepository, JsonlJournal, UuidIds, digest_of};
-pub use config::{ConfigError, SandboxConfig, StaticPolicies};
+pub use config::{ConfigError, SandboxConfig, StaticPolicies, TOKEN_HASHES_ENV};
 pub use wasm::{EngineSettings, VolumeSettings, WasmtimeEngine};

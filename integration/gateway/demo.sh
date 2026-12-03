@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Un agente real usa el sandbox A TRAVÉS del MCP Gateway (ADR 0008). Requiere integration/gateway/up.sh.
+#
+#   agente ──OAuth 2.1──▶ gateway (rol, cuotas, auditoría) ──credencial de Vault + _meta──▶ sandbox (política, Wasm)
+source "$(dirname "$0")/lib.sh"
+require
+G="$ROOT/examples/guests/target/wasm32-wasip1/release"
+[[ -f "$G/wordcount.wasm" ]] || "$ROOT/scripts/build-guests.sh" >/dev/null
+
+say "Carol inicia sesión (OAuth 2.1 + PKCE contra el gateway) y su agente lista herramientas"
+CAROL=$(user_token carol@acme.test "tools:read tools:call")
+mcp "$CAROL" tools/list | jq -r '.result.tools[] | select(.name|startswith("sandbox.")) | "  \(.name): \(.description[0:90])…"'
+
+say "sandbox.describe_policy: qué puede pedir su tenant"
+call_tool "$CAROL" sandbox.describe_policy '{}' | jq -c '.structuredContent | {tenant, volumes, workspace, env, limits_max}'
+
+say "sandbox.upload_module wordcount.wasm (pasa por el gateway: ≤ 1 MB de cuerpo)"
+UPLOAD_ARGS=$(jq -n --rawfile w <(base64 < "$G/wordcount.wasm" | tr -d '\n') '{wasm_base64:$w}')
+MODULE=$(call_tool "$CAROL" sandbox.upload_module "$UPLOAD_ARGS" | jq -r '.structuredContent.module')
+echo "  $MODULE"
+
+say "sandbox.run: volumen poemas (ro) + espacio de trabajo con config.txt"
+RUN=$(call_tool "$CAROL" sandbox.run "$(jq -n --arg m "$MODULE" '{module:$m,
+  files:[{path:"config.txt", content:"top=3"}],
+  capabilities:{workspace:"/work", mounts:[{volume:"poemas", path:"/data"}]}}')")
+jq -r '.structuredContent | "  ejecución \(.execution_id): \(.termination.message)\n  artefacto \(.artifacts[0].path):\n\(.artifacts[0].content | split("\n") | map("    " + .) | join("\n"))"' <<<"$RUN"
+EXECUTION=$(jq -r '.structuredContent.execution_id' <<<"$RUN")
+
+say "Doble autorización 1/2 — el GATEWAY niega a Bob (sin rol sandbox-user): nunca llega al sandbox"
+BOB=$(user_token bob@acme.test "tools:read tools:call")
+call_tool "$BOB" sandbox.run "$(jq -n --arg m "$MODULE" '{module:$m}')" | jq -r '.content[0].text' | sed 's/^/  /'
+
+say "Doble autorización 2/2 — el gateway deja pasar a Carol, pero el SANDBOX aplica la política de su tenant"
+call_tool "$CAROL" sandbox.run "$(jq -n --arg m "$MODULE" '{module:$m, limits:{memory_mib:4096},
+  capabilities:{wall_clock:true, mounts:[{volume:"poemas", path:"/data", access:"rw"}]}}')" |
+  jq -r '.structuredContent.error | "  [\(.code)] \(.message)", (.details[] | "    - \(.)")'
+
+say "Red interna: ni siquiera desde dentro del compose se llama al sandbox sin la credencial"
+"${COMPOSE[@]}" exec -T gateway sh -c \
+  'wget -qS -O- --header="content-type: application/json" --post-data="{}" http://agent-sandbox:7700/mcp 2>&1 | grep -m1 "HTTP/"' |
+  sed 's/^ */  gateway → sandbox sin credencial: /' || true
+
+say "Auditorías cruzadas: requestId del gateway = correlation_id del sandbox"
+AUDITOR=$(user_token alice@acme.test "audit:read")
+GW=$(api GET "/audit?resource=sandbox.run&limit=10" "$AUDITOR" |
+  jq -c '[.events[] | {requestId, outcome, actor: .actor.id, reason}]')
+SBX=$("${COMPOSE[@]}" exec -T agent-sandbox sh -c 'cat /var/lib/agent-sandbox/journal.jsonl' |
+  jq -sc --arg id "$EXECUTION" '[.[] | select(.event=="finished" and .execution_id==$id)][0]')
+CORRELATION=$(jq -r '.correlation_id' <<<"$SBX")
+echo "  sandbox  → finished  execution=$EXECUTION  correlation_id=$CORRELATION  $(jq -c '.result.termination' <<<"$SBX")"
+jq -r --arg c "$CORRELATION" '.[] | select(.requestId==$c) | "  gateway  → tool.call  requestId=\(.requestId)  outcome=\(.outcome)  actor=\(.actor)"' <<<"$GW"
+echo "  (Bob en la auditoría del gateway, nunca en la del sandbox:)"
+jq -r '.[] | select(.actor=="usr_bob") | "  gateway  → tool.call  outcome=\(.outcome)  reason=\(.reason)  actor=\(.actor)"' <<<"$GW"
+"${COMPOSE[@]}" exec -T agent-sandbox sh -c 'grep -c usr_bob /var/lib/agent-sandbox/journal.jsonl || true' | sed 's/^/  eventos de usr_bob en el sandbox: /'

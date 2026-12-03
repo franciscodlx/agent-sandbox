@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use sandbox_domain::{
-    Authorization, ExecutionId, ExecutionOutcome, FileSet, ModuleDigest, PolicyViolation, Principal,
-    SandboxPolicy, TenantId,
+    Authorization, CorrelationId, ExecutionId, ExecutionOutcome, FileSet, ModuleDigest, PolicyViolation,
+    Principal, SandboxPolicy, TenantId,
 };
 use thiserror::Error;
 
@@ -78,24 +78,31 @@ pub trait WasmEngine: Send + Sync {
 
 /// Evento de auditoría de una ejecución.
 #[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `correlation` es el id de la petición en el sistema que llama (p. ej. el `requestId` del
+/// MCP Gateway), para cruzar esta bitácora con su auditoría.
 pub enum JournalEntry {
     ModuleStored {
+        correlation: Option<CorrelationId>,
         principal: Principal,
         digest: ModuleDigest,
         bytes: usize,
     },
     Denied {
+        correlation: Option<CorrelationId>,
         principal: Principal,
         digest: ModuleDigest,
         violations: Vec<PolicyViolation>,
     },
     Started {
+        correlation: Option<CorrelationId>,
         id: ExecutionId,
         principal: Principal,
         digest: ModuleDigest,
         authorization: Authorization,
     },
     Finished {
+        correlation: Option<CorrelationId>,
         id: ExecutionId,
         principal: Principal,
         result: Result<ExecutionOutcome, EngineError>,

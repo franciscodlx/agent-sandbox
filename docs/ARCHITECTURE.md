@@ -10,9 +10,16 @@ agente ──MCP──▶ MCP Gateway ──MCP (Streamable HTTP)──▶ agent
                        └──── herramientas MCP ◀────────┴─────────────────────┘ (vuelven por el gateway)
 ```
 
-El sandbox es un **upstream** más del MCP Gateway: recibe la identidad del usuario en
-`_meta["io.mcp-gateway/identity"]` y una credencial de servicio en cabeceras. Las llamadas a
-herramientas desde dentro del sandbox vuelven a pasar por el gateway (nunca directo).
+El sandbox es un **upstream** más del MCP Gateway (ADR 0008): recibe la identidad del usuario en
+`_meta["io.mcp-gateway/identity"]` y una credencial de servicio (guardada en Vault del lado del
+gateway) en `Authorization`. No se publica al host: solo el gateway lo alcanza. Cada evento de su
+bitácora lleva el `requestId` del gateway como `correlation_id`.
+
+| Capa | Decide | Rechazo típico |
+|---|---|---|
+| Gateway | quién puede llamar qué herramienta (OAuth, rol `sandbox-user`, aprobación, cuotas) | `[forbidden]` |
+| Sandbox | qué puede hacer esa llamada (capacidades y límites del tenant) | `policy_denied` |
+| Wasmtime | lo que el módulo hace de verdad (memoria, combustible, tiempo, disco, sin red) | `termination` |
 
 ## Capas (ADR 0001)
 
@@ -114,3 +121,4 @@ WasmtimeEngine::execute(Job)
 - [ADR 0005](adr/0005-motor-wasmtime-wasi-p1-async.md) — WASI preview 1, ejecución async, un `Store` por ejecución.
 - [ADR 0006](adr/0006-volumenes-espacio-de-trabajo-y-cuota-de-disco.md) — Volúmenes, espacio de trabajo efímero y cuota de disco instrumentada.
 - [ADR 0007](adr/0007-servidor-mcp-y-confianza-con-el-gateway.md) — Servidor MCP sin sesión, confianza delegada en el gateway, configuración y bitácora.
+- [ADR 0008](adr/0008-integracion-con-el-mcp-gateway.md) — Integración con el gateway: topología, secretos en Vault, riesgo, auditoría cruzada.

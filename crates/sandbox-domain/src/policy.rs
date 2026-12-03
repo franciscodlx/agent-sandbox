@@ -357,6 +357,7 @@ mod tests {
                 tenant: TenantId::parse("acme").unwrap(),
                 subject: Subject::parse("agent-1").unwrap(),
             },
+            correlation: None,
             module: ModuleDigest::parse(&"a".repeat(64)).unwrap(),
             args: vec!["main".into()],
             stdin: Vec::new(),

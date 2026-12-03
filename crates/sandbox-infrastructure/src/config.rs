@@ -33,6 +33,10 @@ pub enum ConfigError {
     Invalid(String),
 }
 
+/// Variable de entorno con hashes de credenciales adicionales, separados por comas o espacios.
+/// Permite inyectar el secreto en el despliegue sin versionarlo.
+pub const TOKEN_HASHES_ENV: &str = "SANDBOX_SERVICE_TOKEN_SHA256";
+
 fn invalid(message: impl Into<String>) -> ConfigError {
     ConfigError::Invalid(message.into())
 }
@@ -62,6 +66,8 @@ struct ServerSection {
     #[serde(default = "default_max_module_kib")]
     max_module_kib: usize,
     /// SHA-256 (hex) de cada credencial de servicio aceptada. Nunca la credencial en claro.
+    /// También por la variable de entorno [`TOKEN_HASHES_ENV`] (se suman).
+    #[serde(default)]
     service_token_sha256: Vec<String>,
 }
 
@@ -211,7 +217,13 @@ impl SandboxConfig {
             source,
         })?;
         let base = path.parent().unwrap_or(Path::new("."));
-        Self::parse(&text, base).map_err(|error| match error {
+        let from_env: Vec<String> = std::env::var(TOKEN_HASHES_ENV)
+            .unwrap_or_default()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|hash| !hash.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Self::parse_with_tokens(&text, base, &from_env).map_err(|error| match error {
             ConfigError::Parse { source, .. } => ConfigError::Parse {
                 path: path.to_owned(),
                 source,
@@ -222,6 +234,15 @@ impl SandboxConfig {
 
     /// Interpreta `text`; las rutas relativas se resuelven contra `base`.
     pub fn parse(text: &str, base: &Path) -> Result<Self, ConfigError> {
+        Self::parse_with_tokens(text, base, &[])
+    }
+
+    /// Como [`Self::parse`], sumando hashes de credenciales que no están en el archivo.
+    pub fn parse_with_tokens(
+        text: &str,
+        base: &Path,
+        extra_token_hashes: &[String],
+    ) -> Result<Self, ConfigError> {
         let file: FileConfig = toml::from_str(text).map_err(|source| ConfigError::Parse {
             path: PathBuf::new(),
             source: Box::new(source),
@@ -239,15 +260,19 @@ impl SandboxConfig {
             .listen
             .parse()
             .map_err(|_| invalid(format!("server.listen inválido: {:?}", file.server.listen)))?;
-        if file.server.service_token_sha256.is_empty() {
-            return Err(invalid(
-                "server.service_token_sha256 no puede estar vacío: el sandbox no acepta llamadas anónimas",
-            ));
-        }
-        let service_token_hashes = file
+        let token_hashes: Vec<&String> = file
             .server
             .service_token_sha256
             .iter()
+            .chain(extra_token_hashes)
+            .collect();
+        if token_hashes.is_empty() {
+            return Err(invalid(
+                "no hay credenciales de servicio (server.service_token_sha256 o SANDBOX_SERVICE_TOKEN_SHA256): el sandbox no acepta llamadas anónimas",
+            ));
+        }
+        let service_token_hashes = token_hashes
+            .into_iter()
             .map(|h| {
                 parse_sha256(h).ok_or_else(|| invalid(format!("hash de credencial inválido: {h:?} (64 hex)")))
             })
@@ -443,5 +468,12 @@ capabilities = { workspace = true, random = true, env = ["LANG"], volumes = { da
 
         let anonymous = config(ACME).replace(&format!("[\"{HASH}\"]"), "[]");
         assert!(SandboxConfig::parse(&anonymous, Path::new(".")).is_err());
+        let injected =
+            SandboxConfig::parse_with_tokens(&anonymous, Path::new("."), &[HASH.to_owned()]).unwrap();
+        assert_eq!(
+            injected.service_token_hashes.len(),
+            1,
+            "la credencial puede llegar por entorno"
+        );
     }
 }

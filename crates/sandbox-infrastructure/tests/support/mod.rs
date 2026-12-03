@@ -48,6 +48,7 @@ pub fn job_for(tenant: &str, module: Arc<[u8]>, configure: impl FnOnce(&mut Exec
             tenant: TenantId::parse(tenant).unwrap(),
             subject: Subject::parse("tests").unwrap(),
         },
+        correlation: None,
         module: ModuleDigest::parse(&"0".repeat(64)).unwrap(),
         args: vec!["guest".into()],
         stdin: Vec::new(),

@@ -53,6 +53,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Cli, String> {
                 subject: Subject::parse("cli").map_err(text)?,
             },
             // El digest real lo calcula el almacén (iteración 4); aquí no se usa.
+            correlation: None,
             module: ModuleDigest::parse(&"0".repeat(64)).map_err(text)?,
             args: vec![path.rsplit('/').next().unwrap_or(&path).to_owned()],
             stdin: Vec::new(),

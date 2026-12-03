@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use sandbox_domain::{ModuleDigest, Principal};
+use sandbox_domain::{CorrelationId, ModuleDigest, Principal};
 use thiserror::Error;
 
 use crate::ports::{
@@ -60,6 +60,7 @@ impl UploadModule {
     pub async fn upload(
         &self,
         principal: &Principal,
+        correlation: Option<CorrelationId>,
         bytes: ModuleBytes,
     ) -> Result<ModuleDigest, UploadError> {
         if self.policies.policy_for(&principal.tenant).await?.is_none() {
@@ -76,6 +77,7 @@ impl UploadModule {
         let digest = self.modules.store(&principal.tenant, bytes).await?;
         self.journal
             .record(JournalEntry::ModuleStored {
+                correlation,
                 principal: principal.clone(),
                 digest: digest.clone(),
                 bytes: size,

@@ -21,7 +21,7 @@ fn world_with(engine: ScriptedEngine, journal: RecordingJournal) -> World {
 async fn upload(world: &World, tenant: &str) -> sandbox_domain::ModuleDigest {
     world
         .uploader(1024)
-        .upload(&principal(tenant), Arc::from(WASM))
+        .upload(&principal(tenant), None, Arc::from(WASM))
         .await
         .expect("subida válida")
 }
@@ -180,4 +180,29 @@ async fn engine_failures_are_audited_and_propagated() {
     assert_eq!(error, RunError::Engine(failure.clone()));
     let entries = world.journal.entries.lock().unwrap();
     assert!(matches!(entries.last(), Some(JournalEntry::Finished { result: Err(e), .. }) if *e == failure));
+}
+
+#[tokio::test]
+async fn the_callers_correlation_id_reaches_every_audit_event() {
+    let world = world_with(
+        ScriptedEngine::returning(Ok(ok_outcome(""))),
+        RecordingJournal::default(),
+    );
+    let digest = upload(&world, "acme").await;
+    let mut req = request(principal("acme"), digest);
+    req.correlation = Some(sandbox_domain::CorrelationId::parse("gw-req-42").unwrap());
+
+    world.runner().run(req).await.unwrap();
+
+    let entries = world.journal.entries.lock().unwrap();
+    let correlations: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            JournalEntry::Started { correlation, .. } | JournalEntry::Finished { correlation, .. } => {
+                correlation.as_ref().map(|c| c.as_str().to_owned())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(correlations, ["gw-req-42", "gw-req-42"]);
 }

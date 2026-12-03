@@ -46,6 +46,7 @@ pub fn limit_policy() -> LimitPolicy {
 pub fn request(principal: Principal, module: ModuleDigest) -> ExecutionRequest {
     ExecutionRequest {
         principal,
+        correlation: None,
         module,
         args: vec!["main.wasm".into()],
         stdin: b"entrada".to_vec(),

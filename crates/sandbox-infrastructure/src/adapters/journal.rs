@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use sandbox_application::ports::{EngineError, ExecutionJournal, JournalEntry, PortError};
 use sandbox_domain::{
-    Authorization, EnvName, ExecutionOutcome, GuestPath, LimitKind, Principal, Termination, ToolName,
+    Authorization, CorrelationId, EnvName, ExecutionOutcome, GuestPath, LimitKind, Principal, Termination,
+    ToolName,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -71,11 +72,18 @@ fn who(principal: &Principal) -> Value {
 
 /// Representación estable de un evento. Pública dentro del crate para los tests.
 pub(crate) fn to_json(entry: &JournalEntry) -> Value {
+    let correlation = match entry {
+        JournalEntry::ModuleStored { correlation, .. }
+        | JournalEntry::Denied { correlation, .. }
+        | JournalEntry::Started { correlation, .. }
+        | JournalEntry::Finished { correlation, .. } => correlation.as_ref().map(CorrelationId::as_str),
+    };
     let mut value = match entry {
         JournalEntry::ModuleStored {
             principal,
             digest,
             bytes,
+            ..
         } => json!({
             "event": "module_stored", "who": who(principal), "module": digest.to_string(), "bytes": bytes,
         }),
@@ -83,6 +91,7 @@ pub(crate) fn to_json(entry: &JournalEntry) -> Value {
             principal,
             digest,
             violations,
+            ..
         } => json!({
             "event": "denied",
             "who": who(principal),
@@ -94,6 +103,7 @@ pub(crate) fn to_json(entry: &JournalEntry) -> Value {
             principal,
             digest,
             authorization,
+            ..
         } => json!({
             "event": "started",
             "execution_id": id.as_str(),
@@ -105,6 +115,7 @@ pub(crate) fn to_json(entry: &JournalEntry) -> Value {
             id,
             principal,
             result,
+            ..
         } => json!({
             "event": "finished",
             "execution_id": id.as_str(),
@@ -116,6 +127,7 @@ pub(crate) fn to_json(entry: &JournalEntry) -> Value {
         }),
     };
     value["at_ms"] = json!(now_ms());
+    value["correlation_id"] = json!(correlation);
     value
 }
 
@@ -201,6 +213,7 @@ mod tests {
             SandboxPolicy::deny_all(LimitPolicy::new(limits, limits).unwrap()).allow_env(token.clone());
         let request = ExecutionRequest {
             principal: principal(),
+            correlation: None,
             module: ModuleDigest::parse(&"a".repeat(64)).unwrap(),
             args: vec!["--password=hunter2".into()],
             stdin: b"secreto".to_vec(),
@@ -216,6 +229,7 @@ mod tests {
             limits: LimitRequest::default(),
         };
         let entry = JournalEntry::Started {
+            correlation: Some(CorrelationId::parse("gw-req-1").unwrap()),
             id: sandbox_domain::ExecutionId::parse("e1").unwrap(),
             principal: principal(),
             digest: request.module.clone(),
@@ -238,5 +252,6 @@ mod tests {
         let event: Value = serde_json::from_str(written.trim()).unwrap();
         assert_eq!(event["event"], "started");
         assert_eq!(event["who"]["tenant"], "acme");
+        assert_eq!(event["correlation_id"], "gw-req-1");
     }
 }

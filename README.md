@@ -28,10 +28,19 @@ agente ─▶ MCP Gateway ─▶ agent-sandbox ─▶ [ política → autorizaci
 ## Empezar
 
 ```bash
-docker compose up -d --build     # servidor MCP en :7700 (contenedor de solo lectura, sin capacidades)
+docker compose up -d --build     # servidor MCP en 127.0.0.1:7780 (contenedor de solo lectura, sin capacidades)
 scripts/build-guests.sh          # invitados de ejemplo (Rust → wasm32-wasip1)
 scripts/demo-mcp.sh              # describe_policy → upload_module → run, denegaciones, aislamiento entre tenants
 ```
+
+### Detrás del MCP Gateway (como se usa de verdad)
+
+```bash
+integration/gateway/up.sh        # gateway + sandbox; credencial en Vault; upstream "sandbox" y rol registrados
+integration/gateway/demo.sh      # un usuario con OAuth usa sandbox.* a través del gateway
+```
+
+Ver [integration/gateway/README.md](integration/gateway/README.md).
 
 ## Herramientas MCP (`POST /mcp`, Streamable HTTP sin sesión)
 
@@ -54,9 +63,9 @@ Se construye por iteraciones; cada una deja `scripts/check.sh` en verde.
 | 1 | Fundamentos: workspace hexagonal, dominio (capacidades, límites, política), casos de uso con puertos, ADRs 0001–0004 | ✅ |
 | 2 | Motor Wasmtime: ejecución WASI p1 async, combustible, épocas + timeout, limitador de memoria, stdout/stderr acotados, reloj/azar deterministas, ADR 0005 | ✅ |
 | 3 | Volúmenes `ro`/`rw` por tenant, espacio de trabajo efímero con archivos de entrada y artefactos, cuota de disco exacta por instrumentación del módulo, ADR 0006 | ✅ |
-| 4 | Servidor MCP (rmcp, Streamable HTTP sin sesión, `:7700`): `describe_policy`, `upload_module`, `run`; credencial de servicio + identidad en `_meta`; políticas TOML; almacén y bitácora; Docker endurecido; ADR 0007 | ✅ |
-| 5 | Integración con MCP Gateway: registro como upstream, credencial en Vault, compose conjunto, demo E2E con un agente real | ⏳ |
-| 6 | Herramientas desde el invitado: llamadas a herramientas MCP vía gateway con capacidad explícita | |
+| 4 | Servidor MCP (rmcp, Streamable HTTP sin sesión, host `:7780`): `describe_policy`, `upload_module`, `run`; credencial de servicio + identidad en `_meta`; políticas TOML; almacén y bitácora; Docker endurecido; ADR 0007 | ✅ |
+| 5 | Integración con MCP Gateway: stack conjunto (sandbox no publicado), credencial en Vault, upstream + rol por API, doble autorización, auditorías cruzadas por `requestId`, ADR 0008 | ✅ |
+| 6 | Herramientas desde el invitado: llamadas a herramientas MCP vía gateway con capacidad explícita | ⏳ |
 | 7 | Rendimiento y operación: caché de módulos compilados, pooling allocator, control de admisión, OpenTelemetry + Prometheus | |
 | 8 | Runtimes de lenguaje: JavaScript/Python compilados a Wasm para código generado por agentes | |
 | 9 | Endurecimiento: contenedor sin privilegios, seccomp, fuzzing de la política, CI | |
@@ -73,8 +82,8 @@ scripts/demo-engine.sh                     # recorrido: límites, traps, intento
 scripts/demo-volumes.sh                    # volumen ro, espacio de trabajo, artefactos, cuota de disco
 scripts/cargo.sh run -q -p sandbox-server -- check-config --config config/sandbox.example.toml
 scripts/cargo.sh run -q -p sandbox-server -- token generate   # credencial de servicio + hash
-DOCKER_ARGS="-p 7700:7700" scripts/cargo.sh run -q -p sandbox-server -- serve \
-  --config config/sandbox.example.toml --listen 0.0.0.0:7700   # servidor sin compose
+DOCKER_ARGS="-p 127.0.0.1:7780:7780" scripts/cargo.sh run -q -p sandbox-server -- serve \
+  --config config/sandbox.example.toml --listen 0.0.0.0:7780   # servidor sin compose
 ```
 
 Ejecutar un módulo propio (`.wasm` o `.wat`):

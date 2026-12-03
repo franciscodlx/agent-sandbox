@@ -4,7 +4,8 @@ services:
     build: .
     image: agent-sandbox:dev
     ports:
-      - "7700:7700"
+      # Solo en localhost; 7780 en el host porque 7700 lo usa otro proyecto local.
+      - "127.0.0.1:7780:7700"
     volumes:
       - ./config/sandbox.docker.toml:/etc/agent-sandbox/sandbox.toml:ro
       - ./examples/data/volumes:/srv/volumes:ro

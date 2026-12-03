@@ -20,11 +20,12 @@ use rmcp::model::{CallToolResult, RequestMetaObject};
 use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use sandbox_application::ports::ModuleBytes;
 use sandbox_application::{DescribePolicy, RunInSandbox, UploadModule};
+use sandbox_domain::CorrelationId;
 use serde::Serialize;
 
 use self::dto::{PolicyOutput, RunInput, RunOutput, UploadInput, UploadOutput};
 use self::errors::ToolFailure;
-use self::identity::principal_from;
+use self::identity::caller_from;
 
 /// Casos de uso que las herramientas exponen.
 #[derive(Debug, Clone)]
@@ -70,7 +71,7 @@ impl SandboxTools {
     )]
     async fn describe_policy(&self, meta: RequestMetaObject) -> ToolResult {
         let outcome = async {
-            let principal = principal_from(&meta)?;
+            let principal = caller_from(&meta)?.principal;
             let policy = self.services.describe.describe(&principal).await?;
             Ok::<_, ToolFailure>(PolicyOutput::new(&principal, &policy))
         };
@@ -94,7 +95,7 @@ impl SandboxTools {
         Parameters(input): Parameters<UploadInput>,
     ) -> ToolResult {
         let outcome = async {
-            let principal = principal_from(&meta)?;
+            let caller = caller_from(&meta)?;
             let bytes = BASE64
                 .decode(input.wasm_base64.trim())
                 .map_err(|e| ToolFailure::invalid_input(vec![format!("wasm_base64: {e}")]))?;
@@ -102,10 +103,20 @@ impl SandboxTools {
             let digest = self
                 .services
                 .upload
-                .upload(&principal, ModuleBytes::from(bytes))
+                .upload(
+                    &caller.principal,
+                    caller.correlation.clone(),
+                    ModuleBytes::from(bytes),
+                )
                 .await?;
-            tracing::info!(tenant = %principal.tenant, module = %digest, bytes = size, "módulo subido");
-            Ok(UploadOutput {
+            tracing::info!(
+                tenant = %caller.principal.tenant,
+                correlation_id = caller.correlation.as_ref().map(CorrelationId::as_str),
+                module = %digest,
+                bytes = size,
+                "módulo subido"
+            );
+            Ok::<_, ToolFailure>(UploadOutput {
                 module: digest.to_string(),
                 bytes: size,
             })
@@ -128,13 +139,13 @@ impl SandboxTools {
     )]
     async fn run(&self, meta: RequestMetaObject, Parameters(input): Parameters<RunInput>) -> ToolResult {
         let outcome = async {
-            let principal = principal_from(&meta)?;
-            let request = input
-                .into_request(principal.clone())
-                .map_err(ToolFailure::invalid_input)?;
+            let caller = caller_from(&meta)?;
+            let (tenant, correlation) = (caller.principal.tenant.clone(), caller.correlation.clone());
+            let request = input.into_request(caller).map_err(ToolFailure::invalid_input)?;
             let report = self.services.run.run(request).await?;
             tracing::info!(
-                tenant = %principal.tenant,
+                tenant = %tenant,
+                correlation_id = correlation.as_ref().map(CorrelationId::as_str),
                 execution_id = %report.id,
                 termination = %report.outcome.termination,
                 fuel = report.outcome.usage.fuel_consumed,

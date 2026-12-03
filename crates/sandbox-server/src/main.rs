@@ -45,6 +45,11 @@ enum Command {
         #[arg(long, env = "SANDBOX_CONFIG", default_value = "config/sandbox.toml")]
         config: PathBuf,
     },
+    /// Comprueba `/healthz` del servidor local (para el HEALTHCHECK del contenedor).
+    Healthcheck {
+        #[arg(long, env = "SANDBOX_LISTEN", default_value = "127.0.0.1:7700")]
+        listen: SocketAddr,
+    },
     /// Credenciales de servicio.
     Token {
         #[command(subcommand)]
@@ -116,6 +121,28 @@ async fn shutdown() {
     tracing::info!("apagando: se terminan las ejecuciones en curso");
 }
 
+/// GET /healthz por HTTP/1.0 sin dependencias: la imagen no trae curl.
+fn healthcheck(listen: SocketAddr) -> Result<(), String> {
+    use std::io::Write as _;
+    let target = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), listen.port());
+    let mut stream = std::net::TcpStream::connect_timeout(&target, std::time::Duration::from_secs(2))
+        .map_err(|e| format!("{target}: {e}"))?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .map_err(|e| e.to_string())?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).map_err(|e| e.to_string())?;
+    let status = response.lines().next().unwrap_or_default();
+    if status.contains(" 200 ") {
+        Ok(())
+    } else {
+        Err(format!("respuesta inesperada: {status}"))
+    }
+}
+
 fn generate_token() -> String {
     // Dos UUID v4 (≈ 244 bits aleatorios del SO) sin guiones.
     format!(
@@ -143,6 +170,7 @@ async fn main() -> ExitCode {
                 println!("  - {tenant}");
             }
         }),
+        Command::Healthcheck { listen } => healthcheck(listen),
         Command::Token {
             action: TokenAction::Generate,
         } => {

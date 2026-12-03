@@ -1,0 +1,34 @@
+# Sandbox detrás del MCP Gateway: un solo stack con ambos proyectos (ADR 0008).
+#
+#   integration/gateway/up.sh     # genera la credencial, levanta todo y registra el upstream
+#   integration/gateway/demo.sh   # un usuario real (OAuth) usa sandbox.* a través del gateway
+#   integration/gateway/down.sh
+#
+# Se incluye el compose del gateway tal cual (../../../mcp-gateway): no se modifica ese repo.
+
+name: agent-sandbox-gateway
+
+include:
+  - path: ../../../mcp-gateway/docker-compose.yml
+
+services:
+  # Sistema interno: NO se publica al host. Solo el gateway lo alcanza por la red del compose.
+  agent-sandbox:
+    build: ../..
+    image: agent-sandbox:dev
+    environment:
+      SANDBOX_SERVICE_TOKEN_SHA256: ${SANDBOX_SERVICE_TOKEN_SHA256:?ejecuta integration/gateway/up.sh}
+      RUST_LOG: info
+    volumes:
+      - ./sandbox.toml:/etc/agent-sandbox/sandbox.toml:ro
+      - ../../examples/data/volumes:/srv/volumes:ro
+      - sandbox-data:/var/lib/agent-sandbox
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  sandbox-data:

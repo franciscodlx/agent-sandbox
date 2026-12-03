@@ -17,5 +17,6 @@ ENV SANDBOX_CONFIG=/etc/agent-sandbox/sandbox.toml \
     SANDBOX_LISTEN=0.0.0.0:7700 \
     LOG_FORMAT=json
 EXPOSE 7700
+HEALTHCHECK --interval=5s --timeout=3s --retries=10 CMD ["agent-sandbox", "healthcheck"]
 ENTRYPOINT ["agent-sandbox"]
 CMD ["serve"]

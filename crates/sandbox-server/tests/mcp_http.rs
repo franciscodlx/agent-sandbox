@@ -78,7 +78,7 @@ limits.ceiling  = {{ memory_mib = 16, fuel = 10000000, wall_ms = 2000, output_ki
         let body = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": { "name": tool, "arguments": arguments,
-                        "_meta": { "io.mcp-gateway/identity": { "tenantId": tenant, "subject": "agente@tests" } } }
+                        "_meta": { "io.mcp-gateway/identity": { "tenantId": tenant, "subject": "agente@tests", "requestId": "gw-req-77" } } }
         });
         let (status, response) = self.post(Some(TOKEN), &body).await;
         assert_eq!(status, StatusCode::OK, "{response}");
@@ -250,5 +250,12 @@ async fn every_call_is_audited_without_content() {
         })
         .collect();
     assert_eq!(events, ["module_stored", "started", "finished"]);
+    for line in journal.lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            event["correlation_id"], "gw-req-77",
+            "cada evento se cruza con la auditoría del gateway"
+        );
+    }
     assert!(!journal.contains("dato-confidencial"));
 }
