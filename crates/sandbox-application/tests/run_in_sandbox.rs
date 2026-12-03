@@ -1,0 +1,183 @@
+mod support;
+
+use std::sync::Arc;
+
+use sandbox_application::RunError;
+use sandbox_application::ports::{EngineError, JournalEntry};
+use sandbox_domain::{LimitKind, PolicyViolation, SandboxPolicy, Termination};
+use support::{
+    MemoryPolicies, RecordingJournal, ScriptedEngine, WASM, World, limit_policy, ok_outcome, principal,
+    request,
+};
+
+fn world_with(engine: ScriptedEngine, journal: RecordingJournal) -> World {
+    World::new(
+        MemoryPolicies::default().with("acme", SandboxPolicy::deny_all(limit_policy())),
+        engine,
+        journal,
+    )
+}
+
+async fn upload(world: &World, tenant: &str) -> sandbox_domain::ModuleDigest {
+    world
+        .uploader(1024)
+        .upload(&principal(tenant), Arc::from(WASM))
+        .await
+        .expect("subida válida")
+}
+
+#[tokio::test]
+async fn authorized_execution_is_audited_before_and_after() {
+    let world = world_with(
+        ScriptedEngine::returning(Ok(ok_outcome("hola"))),
+        RecordingJournal::default(),
+    );
+    let digest = upload(&world, "acme").await;
+
+    let report = world
+        .runner()
+        .run(request(principal("acme"), digest.clone()))
+        .await
+        .unwrap();
+
+    assert_eq!(report.id.as_str(), "exec-1");
+    assert_eq!(report.outcome.stdout.lossy(), "hola");
+    assert_eq!(report.authorization.limits(), limit_policy().defaults());
+    assert_eq!(world.journal_kinds(), ["stored", "started", "finished"]);
+
+    let jobs = world.engine.jobs.lock().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].digest, digest);
+    assert_eq!(jobs[0].stdin, b"entrada");
+    assert_eq!(&*jobs[0].module, WASM);
+}
+
+#[tokio::test]
+async fn policy_denial_never_reaches_the_engine_and_is_audited() {
+    let world = world_with(
+        ScriptedEngine::returning(Ok(ok_outcome(""))),
+        RecordingJournal::default(),
+    );
+    let digest = upload(&world, "acme").await;
+    let mut req = request(principal("acme"), digest);
+    req.capabilities.wall_clock = true;
+
+    let error = world.runner().run(req).await.unwrap_err();
+
+    assert_eq!(
+        error,
+        RunError::Denied(vec![PolicyViolation::WallClockNotAllowed])
+    );
+    assert!(world.engine.jobs.lock().unwrap().is_empty());
+    assert_eq!(world.journal_kinds(), ["stored", "denied"]);
+}
+
+#[tokio::test]
+async fn tenant_without_policy_cannot_run_anything() {
+    let world = world_with(
+        ScriptedEngine::returning(Ok(ok_outcome(""))),
+        RecordingJournal::default(),
+    );
+    let digest = upload(&world, "acme").await;
+
+    let error = world
+        .runner()
+        .run(request(principal("intruso"), digest))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error, RunError::NoPolicy);
+    assert!(world.engine.jobs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_module_from_another_tenant_is_indistinguishable_from_a_missing_one() {
+    let policies = MemoryPolicies::default()
+        .with("acme", SandboxPolicy::deny_all(limit_policy()))
+        .with("globex", SandboxPolicy::deny_all(limit_policy()));
+    let world = World::new(
+        policies,
+        ScriptedEngine::returning(Ok(ok_outcome(""))),
+        RecordingJournal::default(),
+    );
+    let digest = upload(&world, "acme").await;
+
+    let error = world
+        .runner()
+        .run(request(principal("globex"), digest.clone()))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error, RunError::ModuleNotFound(digest));
+    assert!(world.engine.jobs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn no_execution_happens_if_the_start_cannot_be_audited() {
+    // Escritura 0 = subida; desde la 1 (el `Started`) la bitácora falla.
+    let journal = RecordingJournal {
+        fail_from: Some(1),
+        ..RecordingJournal::default()
+    };
+    let world = world_with(ScriptedEngine::returning(Ok(ok_outcome(""))), journal);
+    let digest = upload(&world, "acme").await;
+
+    let error = world
+        .runner()
+        .run(request(principal("acme"), digest))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, RunError::Port(_)));
+    assert!(
+        world.engine.jobs.lock().unwrap().is_empty(),
+        "sin auditoría de inicio no se ejecuta"
+    );
+}
+
+#[tokio::test]
+async fn exhausted_limits_are_a_result_not_an_error() {
+    let mut outcome = ok_outcome("parcial");
+    outcome.termination = Termination::LimitExceeded {
+        kind: LimitKind::Fuel,
+    };
+    let world = world_with(
+        ScriptedEngine::returning(Ok(outcome)),
+        RecordingJournal::default(),
+    );
+    let digest = upload(&world, "acme").await;
+
+    let report = world
+        .runner()
+        .run(request(principal("acme"), digest))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        report.outcome.termination,
+        Termination::LimitExceeded {
+            kind: LimitKind::Fuel
+        }
+    );
+    assert!(!report.outcome.succeeded());
+}
+
+#[tokio::test]
+async fn engine_failures_are_audited_and_propagated() {
+    let failure = EngineError::UnsupportedImport("wasi:sockets/tcp".into());
+    let world = world_with(
+        ScriptedEngine::returning(Err(failure.clone())),
+        RecordingJournal::default(),
+    );
+    let digest = upload(&world, "acme").await;
+
+    let error = world
+        .runner()
+        .run(request(principal("acme"), digest))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error, RunError::Engine(failure.clone()));
+    let entries = world.journal.entries.lock().unwrap();
+    assert!(matches!(entries.last(), Some(JournalEntry::Finished { result: Err(e), .. }) if *e == failure));
+}

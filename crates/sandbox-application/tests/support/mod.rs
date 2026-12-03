@@ -1,0 +1,238 @@
+//! Dobles de prueba de los puertos. Deterministas, en memoria y sin Wasmtime.
+#![allow(dead_code, unreachable_pub, clippy::unwrap_used)]
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use sandbox_application::ports::{
+    EngineError, ExecutionJournal, IdGenerator, Job, JournalEntry, ModuleBytes, ModuleRejected,
+    ModuleRepository, PolicyRepository, PortError, WasmEngine,
+};
+use sandbox_application::{RunInSandbox, UploadModule};
+use sandbox_domain::{
+    CapabilityRequest, CapturedOutput, ExecutionId, ExecutionOutcome, ExecutionRequest, LimitPolicy,
+    LimitRequest, ModuleDigest, Principal, ResourceLimits, ResourceUsage, SandboxPolicy, Subject, TenantId,
+    Termination,
+};
+
+pub fn principal(tenant: &str) -> Principal {
+    Principal {
+        tenant: TenantId::parse(tenant).unwrap(),
+        subject: Subject::parse("agent@acme.dev").unwrap(),
+    }
+}
+
+pub fn limit_policy() -> LimitPolicy {
+    let defaults = ResourceLimits {
+        memory_bytes: 16 << 20,
+        fuel: 1_000_000,
+        wall_time: Duration::from_secs(1),
+        output_bytes: 64 << 10,
+    };
+    LimitPolicy::new(
+        defaults,
+        ResourceLimits {
+            memory_bytes: 64 << 20,
+            ..defaults
+        },
+    )
+    .unwrap()
+}
+
+pub fn request(principal: Principal, module: ModuleDigest) -> ExecutionRequest {
+    ExecutionRequest {
+        principal,
+        module,
+        args: vec!["main.wasm".into()],
+        stdin: b"entrada".to_vec(),
+        capabilities: CapabilityRequest::default(),
+        limits: LimitRequest::default(),
+    }
+}
+
+pub fn ok_outcome(stdout: &str) -> ExecutionOutcome {
+    ExecutionOutcome {
+        termination: Termination::Exited { code: 0 },
+        stdout: CapturedOutput {
+            bytes: stdout.as_bytes().to_vec(),
+            truncated: false,
+        },
+        stderr: CapturedOutput::default(),
+        usage: ResourceUsage {
+            fuel_consumed: 42,
+            peak_memory_bytes: 65_536,
+            wall_time: Duration::from_millis(3),
+        },
+    }
+}
+
+/// Digest falso pero bien formado: el byte de relleno se deriva del largo del contenido.
+fn fake_digest(bytes: &[u8]) -> ModuleDigest {
+    let nibble = b"0123456789abcdef"[bytes.len() % 16] as char;
+    ModuleDigest::parse(&nibble.to_string().repeat(64)).unwrap()
+}
+
+#[derive(Default)]
+pub struct MemoryModules {
+    pub stored: Mutex<HashMap<(TenantId, ModuleDigest), ModuleBytes>>,
+}
+
+#[async_trait]
+impl ModuleRepository for MemoryModules {
+    async fn store(&self, tenant: &TenantId, bytes: ModuleBytes) -> Result<ModuleDigest, PortError> {
+        let digest = fake_digest(&bytes);
+        self.stored
+            .lock()
+            .unwrap()
+            .insert((tenant.clone(), digest.clone()), bytes);
+        Ok(digest)
+    }
+
+    async fn load(&self, tenant: &TenantId, digest: &ModuleDigest) -> Result<Option<ModuleBytes>, PortError> {
+        Ok(self
+            .stored
+            .lock()
+            .unwrap()
+            .get(&(tenant.clone(), digest.clone()))
+            .cloned())
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryPolicies {
+    pub by_tenant: HashMap<TenantId, SandboxPolicy>,
+}
+
+impl MemoryPolicies {
+    pub fn with(mut self, tenant: &str, policy: SandboxPolicy) -> Self {
+        self.by_tenant.insert(TenantId::parse(tenant).unwrap(), policy);
+        self
+    }
+}
+
+#[async_trait]
+impl PolicyRepository for MemoryPolicies {
+    async fn policy_for(&self, tenant: &TenantId) -> Result<Option<SandboxPolicy>, PortError> {
+        Ok(self.by_tenant.get(tenant).cloned())
+    }
+}
+
+/// Motor guionizado: devuelve la respuesta configurada y recuerda los trabajos recibidos.
+pub struct ScriptedEngine {
+    pub response: Mutex<Result<ExecutionOutcome, EngineError>>,
+    pub jobs: Mutex<Vec<Job>>,
+}
+
+impl ScriptedEngine {
+    pub fn returning(response: Result<ExecutionOutcome, EngineError>) -> Self {
+        Self {
+            response: Mutex::new(response),
+            jobs: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl WasmEngine for ScriptedEngine {
+    /// Acepta solo binarios con la cabecera mágica de WebAssembly.
+    fn validate(&self, bytes: &[u8]) -> Result<(), ModuleRejected> {
+        if bytes.starts_with(b"\0asm") {
+            Ok(())
+        } else {
+            Err(ModuleRejected("no es WebAssembly".into()))
+        }
+    }
+
+    async fn execute(&self, job: Job) -> Result<ExecutionOutcome, EngineError> {
+        self.jobs.lock().unwrap().push(job);
+        self.response.lock().unwrap().clone()
+    }
+}
+
+/// Bitácora que puede fallar a partir de la N-ésima escritura.
+#[derive(Default)]
+pub struct RecordingJournal {
+    pub entries: Mutex<Vec<JournalEntry>>,
+    pub fail_from: Option<usize>,
+}
+
+#[async_trait]
+impl ExecutionJournal for RecordingJournal {
+    async fn record(&self, entry: JournalEntry) -> Result<(), PortError> {
+        let mut entries = self.entries.lock().unwrap();
+        if self.fail_from.is_some_and(|n| entries.len() >= n) {
+            return Err(PortError("bitácora no disponible".into()));
+        }
+        entries.push(entry);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct SequentialIds(AtomicUsize);
+
+impl IdGenerator for SequentialIds {
+    fn execution_id(&self) -> ExecutionId {
+        let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+        ExecutionId::parse(&format!("exec-{n}")).unwrap()
+    }
+}
+
+/// Mundo de prueba con todos los dobles cableados.
+pub struct World {
+    pub policies: Arc<MemoryPolicies>,
+    pub modules: Arc<MemoryModules>,
+    pub engine: Arc<ScriptedEngine>,
+    pub journal: Arc<RecordingJournal>,
+}
+
+impl World {
+    pub fn new(policies: MemoryPolicies, engine: ScriptedEngine, journal: RecordingJournal) -> Self {
+        Self {
+            policies: Arc::new(policies),
+            modules: Arc::new(MemoryModules::default()),
+            engine: Arc::new(engine),
+            journal: Arc::new(journal),
+        }
+    }
+
+    pub fn runner(&self) -> RunInSandbox {
+        RunInSandbox::new(
+            self.policies.clone(),
+            self.modules.clone(),
+            self.engine.clone(),
+            self.journal.clone(),
+            Arc::new(SequentialIds::default()),
+        )
+    }
+
+    pub fn uploader(&self, max_module_bytes: usize) -> UploadModule {
+        UploadModule::new(
+            self.policies.clone(),
+            self.modules.clone(),
+            self.engine.clone(),
+            self.journal.clone(),
+            max_module_bytes,
+        )
+    }
+
+    pub fn journal_kinds(&self) -> Vec<&'static str> {
+        self.journal
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| match entry {
+                JournalEntry::ModuleStored { .. } => "stored",
+                JournalEntry::Denied { .. } => "denied",
+                JournalEntry::Started { .. } => "started",
+                JournalEntry::Finished { .. } => "finished",
+            })
+            .collect()
+    }
+}
+
+pub const WASM: &[u8] = b"\0asm\x01\0\0\0";

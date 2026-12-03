@@ -1,0 +1,28 @@
+# CLAUDE.md — Agent Sandbox
+
+Sandbox de agentes en Rust (edición 2024, toolchain 1.100 fijado): ejecuta código y herramientas
+generadas por agentes como módulos WebAssembly en Wasmtime/WASI, con capacidades explícitas,
+límites de CPU/memoria y conexión al MCP Gateway (`../mcp-gateway`). Docs: `README.md`,
+`docs/ARCHITECTURE.md`, `docs/adr/`.
+
+## Comandos
+
+- Sin Rust en el host: `scripts/cargo.sh <args>` (cargo en Docker, imagen `docker/dev.Dockerfile`). Con Rust local usa cargo directo.
+- Verde antes de terminar: `scripts/check.sh` (fmt --check + clippy `-D warnings` + tests).
+- Puertos reservados: 7700 (API MCP del sandbox, iteraciones futuras).
+
+## Reglas
+
+- Capas: `sandbox-domain` (puro: sin IO, sin async, sin Wasmtime) → `sandbox-application` (casos de uso + puertos) → `sandbox-infrastructure` / `sandbox-server`. No agregues dependencias de IO al dominio.
+- Deny-by-default: una capacidad nueva entra como campo de `CapabilityRequest`, permiso en `SandboxPolicy`, violación en `PolicyViolation`, fila en la tabla del ADR 0003 y test de "denegada por defecto".
+- `Authorization` y `Grant` solo los construye `SandboxPolicy::authorize`. No añadas constructores públicos.
+- Nunca recortar en silencio: pedir de más es `PolicyViolation`, y se reportan todas.
+- No existe capacidad de red; la salida al exterior es solo vía herramientas del MCP Gateway.
+- Agotar un límite o un trap es `ExecutionOutcome`, no `Err`. `EngineError` es solo para fallos del sistema.
+- Todo puerto de datos recibe `TenantId`; un recurso de otro tenant responde igual que uno inexistente.
+- Sin auditoría de inicio no hay ejecución (`JournalEntry::Started` antes del motor).
+- Valores de env, args, stdin y salidas no van a logs ni trazas (`Debug` manual).
+- Un puerto nuevo o cambio de puerto: actualizar los dobles de `crates/sandbox-application/tests/support`.
+- Versión de Wasmtime fijada exacta; actualizarla es un cambio propio que revisa sus avisos de seguridad.
+- Cada decisión de arquitectura nueva: ADR en `docs/adr/` (plantilla `0000-plantilla.md`) y enlace en `docs/ARCHITECTURE.md`.
+- Prosa y comentarios en español; identificadores en inglés.
