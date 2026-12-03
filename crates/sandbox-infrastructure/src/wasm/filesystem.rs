@@ -1,5 +1,6 @@
 //! Sistema de archivos del invitado: volúmenes del tenant, espacio de trabajo efímero,
-//! medición de disco y recolección de artefactos (ADR 0006).
+//! medición de disco y recolección de artefactos (ADR 0006), y los archivos de los runtimes de
+//! lenguaje: el script y la biblioteca del intérprete, de solo lectura bajo `/runtime` (ADR 0011).
 //!
 //! Todo aquí es IO bloqueante: el motor lo llama desde `spawn_blocking`.
 
@@ -9,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use sandbox_application::ports::EngineError;
+use sandbox_application::ports::{EngineError, ScriptJob};
 use sandbox_domain::{Access, Artifacts, FileSet, Grant, GuestPath, RelativePath, TenantId};
 use tempfile::TempDir;
 use wasmtime_wasi::FsPerms;
@@ -41,6 +42,15 @@ impl Default for VolumeSettings {
     }
 }
 
+/// Archivos que el operador instala con un runtime (ADR 0011).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeSettings {
+    /// Directorios del host montados de solo lectura (p. ej. `/runtime/lib` → biblioteca estándar).
+    pub assets: Vec<(GuestPath, PathBuf)>,
+    /// Variables de entorno del intérprete (p. ej. `PYTHONHOME`). Prevalecen sobre las del agente.
+    pub env: Vec<(String, String)>,
+}
+
 /// Directorio del host que se preabre en el invitado.
 #[derive(Debug)]
 pub(crate) struct Preopen {
@@ -52,9 +62,13 @@ pub(crate) struct Preopen {
 /// Sistema de archivos listo para una ejecución. Al soltarse borra el espacio de trabajo.
 #[derive(Debug)]
 pub(crate) struct PreparedFs {
-    /// Orden de preapertura: espacio de trabajo primero (fd 3), luego montajes en el orden pedido.
+    /// Orden de preapertura: espacio de trabajo primero (fd 3), luego montajes en el orden pedido
+    /// y, al final, los del runtime (directorio del script y luego sus archivos).
     pub(crate) preopens: Vec<Preopen>,
     workspace: Option<TempDir>,
+    /// Directorio temporal con el script (solo lectura para el invitado). Se guarda solo para que
+    /// se borre al soltarse `PreparedFs`.
+    _source: Option<TempDir>,
     writable: Vec<PathBuf>,
     /// Bytes en lo escribible al empezar (después de copiar los archivos de entrada).
     baseline_bytes: u64,
@@ -74,6 +88,7 @@ impl PreparedFs {
         tenant: &TenantId,
         grant: &Grant,
         files: &FileSet,
+        script: Option<(&ScriptJob, &RuntimeSettings)>,
     ) -> Result<Self, EngineError> {
         let mut preopens = Vec::new();
         let mut writable = Vec::new();
@@ -103,9 +118,22 @@ impl PreparedFs {
             preopens.push(preopen(dir, &mount.guest, mount.access));
         }
 
+        let source = match script {
+            Some((script, runtime)) => {
+                let (dir, guest_dir) = place_source(&settings.workspace_root, script).map_err(io_error)?;
+                preopens.push(preopen(dir.path().to_owned(), &guest_dir, Access::ReadOnly));
+                for (guest, host) in &runtime.assets {
+                    preopens.push(preopen(host.clone(), guest, Access::ReadOnly));
+                }
+                Some(dir)
+            }
+            None => None,
+        };
+
         let mut prepared = Self {
             preopens,
             workspace,
+            _source: source,
             writable,
             baseline_bytes: 0,
         };
@@ -168,6 +196,18 @@ fn preopen(host: PathBuf, guest: &GuestPath, access: Access) -> Preopen {
         guest: guest.as_str().to_owned(),
         perms,
     }
+}
+
+/// Escribe el script en un directorio nuevo y devuelve también la ruta del invitado donde se
+/// monta (el directorio de `source_path`).
+fn place_source(root: &Path, script: &ScriptJob) -> io::Result<(TempDir, GuestPath)> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "ruta del script sin directorio");
+    let (guest_dir, file_name) = script.source_path.as_str().rsplit_once('/').ok_or_else(invalid)?;
+    let guest_dir = GuestPath::parse(guest_dir).map_err(|_| invalid())?;
+    fs::create_dir_all(root)?;
+    let dir = tempfile::Builder::new().prefix("src-").tempdir_in(root)?;
+    fs::write(dir.path().join(file_name), script.source.as_bytes())?;
+    Ok((dir, guest_dir))
 }
 
 fn create_workspace(root: &Path, files: &FileSet) -> io::Result<TempDir> {

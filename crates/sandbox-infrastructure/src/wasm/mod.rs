@@ -13,4 +13,4 @@ mod ticker;
 mod tools;
 
 pub use engine::{EngineSettings, PoolingSettings, WasmtimeEngine};
-pub use filesystem::VolumeSettings;
+pub use filesystem::{RuntimeSettings, VolumeSettings};

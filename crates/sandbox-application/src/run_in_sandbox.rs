@@ -3,13 +3,15 @@
 use std::sync::Arc;
 
 use sandbox_domain::{
-    Authorization, ExecutionId, ExecutionOutcome, ExecutionRequest, ModuleDigest, PolicyViolation,
+    Authorization, ExecutionId, ExecutionOutcome, ExecutionRequest, ModuleDigest, PolicyViolation, Program,
+    RuntimeName,
 };
 use thiserror::Error;
 
 use crate::ports::{
-    AdmissionControl, EngineError, ExecutionJournal, IdGenerator, Job, JournalEntry, ModuleRepository,
-    Overloaded, PolicyRepository, PortError, ToolGateway, WasmEngine,
+    AdmissionControl, AdmissionPermit, EngineError, ExecutionJournal, IdGenerator, Job, JournalEntry,
+    ModuleBytes, ModuleRepository, Overloaded, PolicyRepository, PortError, RuntimeCatalog, ScriptJob,
+    ToolGateway, WasmEngine,
 };
 use crate::tools::{SessionScope, ToolSession};
 
@@ -22,6 +24,9 @@ pub enum RunError {
     /// Mismo error si no existe o es de otro tenant: no se revela qué digests existen.
     #[error("módulo {0} no encontrado")]
     ModuleNotFound(ModuleDigest),
+    /// La política lo permite pero el operador no lo instaló (o no está disponible).
+    #[error("el runtime '{0}' no está instalado en este sandbox")]
+    RuntimeUnavailable(RuntimeName),
     /// Sobrecarga: reintentable. La petición era válida.
     #[error(transparent)]
     Overloaded(#[from] Overloaded),
@@ -49,6 +54,7 @@ pub struct RunDependencies {
     pub ids: Arc<dyn IdGenerator>,
     pub tools: Arc<dyn ToolGateway>,
     pub admission: Arc<dyn AdmissionControl>,
+    pub runtimes: Arc<dyn RuntimeCatalog>,
 }
 
 impl std::fmt::Debug for RunDependencies {
@@ -96,7 +102,7 @@ impl RunInSandbox {
                     .record(JournalEntry::Denied {
                         correlation,
                         principal,
-                        digest: request.module,
+                        program: request.program,
                         violations: violations.clone(),
                     })
                     .await?;
@@ -104,29 +110,19 @@ impl RunInSandbox {
             }
         };
 
-        let module = self
-            .deps
-            .modules
-            .load(&principal.tenant, &request.module)
-            .await?
-            .ok_or_else(|| RunError::ModuleNotFound(request.module.clone()))?;
+        let Executable {
+            digest,
+            module,
+            args,
+            script,
+        } = self
+            .executable(&principal.tenant, &request.program, request.args)
+            .await?;
 
         // El cupo se mantiene hasta que el motor termina (se suelta al salir de la función).
-        let _permit = match self.deps.admission.admit(&principal.tenant).await {
-            Ok(permit) => permit,
-            Err(reason) => {
-                self.deps
-                    .journal
-                    .record(JournalEntry::Throttled {
-                        correlation,
-                        principal,
-                        digest: request.module,
-                        reason,
-                    })
-                    .await?;
-                return Err(RunError::Overloaded(reason));
-            }
-        };
+        let _permit = self
+            .admit(&principal, correlation.as_ref(), &request.program)
+            .await?;
 
         let id = self.deps.ids.execution_id();
         self.deps
@@ -135,7 +131,8 @@ impl RunInSandbox {
                 correlation: correlation.clone(),
                 id: id.clone(),
                 principal: principal.clone(),
-                digest: request.module.clone(),
+                program: request.program,
+                module: digest.clone(),
                 authorization: authorization.clone(),
             })
             .await?;
@@ -157,12 +154,13 @@ impl RunInSandbox {
             .execute(Job {
                 execution_id: id.clone(),
                 tenant: principal.tenant.clone(),
-                digest: request.module,
+                digest,
                 module,
-                args: request.args,
+                args,
                 stdin: request.stdin,
                 files: request.files,
                 authorization: authorization.clone(),
+                script,
                 tools,
             })
             .await;
@@ -183,4 +181,83 @@ impl RunInSandbox {
             outcome: result?,
         })
     }
+
+    /// Pide un cupo de ejecución; si no lo hay, lo audita (`Throttled`) y rechaza.
+    async fn admit(
+        &self,
+        principal: &sandbox_domain::Principal,
+        correlation: Option<&sandbox_domain::CorrelationId>,
+        program: &Program,
+    ) -> Result<AdmissionPermit, RunError> {
+        match self.deps.admission.admit(&principal.tenant).await {
+            Ok(permit) => Ok(permit),
+            Err(reason) => {
+                self.deps
+                    .journal
+                    .record(JournalEntry::Throttled {
+                        correlation: correlation.cloned(),
+                        principal: principal.clone(),
+                        program: program.clone(),
+                        reason,
+                    })
+                    .await?;
+                Err(RunError::Overloaded(reason))
+            }
+        }
+    }
+
+    /// Qué binario corre y con qué `argv`. Un script corre en el intérprete de su runtime:
+    /// `argv` = argumentos del runtime + ruta del script + argumentos del usuario.
+    async fn executable(
+        &self,
+        tenant: &sandbox_domain::TenantId,
+        program: &Program,
+        args: Vec<String>,
+    ) -> Result<Executable, RunError> {
+        match program {
+            Program::Module(digest) => {
+                let module = self
+                    .deps
+                    .modules
+                    .load(tenant, digest)
+                    .await?
+                    .ok_or_else(|| RunError::ModuleNotFound(digest.clone()))?;
+                Ok(Executable {
+                    digest: digest.clone(),
+                    module,
+                    args,
+                    script: None,
+                })
+            }
+            Program::Script(script) => {
+                let runtime = self
+                    .deps
+                    .runtimes
+                    .resolve(&script.runtime)
+                    .await?
+                    .ok_or_else(|| RunError::RuntimeUnavailable(script.runtime.clone()))?;
+                let mut command_line = runtime.argv;
+                command_line.push(runtime.source_path.to_string());
+                command_line.extend(args);
+                Ok(Executable {
+                    digest: runtime.digest,
+                    module: runtime.module,
+                    args: command_line,
+                    script: Some(ScriptJob {
+                        runtime: script.runtime.clone(),
+                        source_path: runtime.source_path,
+                        source: script.source.clone(),
+                    }),
+                })
+            }
+        }
+    }
+}
+
+/// Binario resuelto para una ejecución.
+struct Executable {
+    digest: ModuleDigest,
+    module: ModuleBytes,
+    args: Vec<String>,
+    script: Option<ScriptJob>,
 }

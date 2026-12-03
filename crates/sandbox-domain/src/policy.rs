@@ -10,6 +10,7 @@ use thiserror::Error;
 use crate::capability::{Access, EnvName, Grant, GuestPath, ToolName, VolumeName};
 use crate::execution::ExecutionRequest;
 use crate::limits::{LimitKind, LimitPolicy, ResourceLimits};
+use crate::program::{Program, RUNTIME_ROOT, RuntimeName, overlaps_reserved};
 
 /// Motivo concreto de rechazo. Se devuelven todos a la vez para que el agente corrija de una.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -50,6 +51,14 @@ pub enum PolicyViolation {
     WorkspaceNotAllowed,
     #[error("se enviaron archivos de entrada sin pedir espacio de trabajo")]
     FilesWithoutWorkspace,
+    #[error("el runtime '{runtime}' no está permitido")]
+    RuntimeNotAllowed { runtime: RuntimeName },
+    #[error("el script ocupa {bytes} bytes; el máximo es {max}")]
+    SourceTooLarge { bytes: usize, max: usize },
+    #[error("el script está vacío")]
+    EmptySource,
+    #[error("{path} está reservada para los runtimes ({root})", root = RUNTIME_ROOT)]
+    ReservedPath { path: GuestPath },
     #[error("demasiados archivos de entrada: {count} (máximo {max})")]
     TooManyFiles { count: usize, max: usize },
     #[error("los archivos de entrada suman {bytes} bytes; el máximo es {max}")]
@@ -65,6 +74,8 @@ pub struct InputLimits {
     pub max_files: usize,
     /// Suma máxima de los archivos de entrada.
     pub max_files_bytes: usize,
+    /// Tamaño máximo del código fuente de un script.
+    pub max_source_bytes: usize,
 }
 
 impl Default for InputLimits {
@@ -75,6 +86,7 @@ impl Default for InputLimits {
             max_stdin_bytes: 1024 * 1024,
             max_files: 64,
             max_files_bytes: 8 * 1024 * 1024,
+            max_source_bytes: 256 * 1024,
         }
     }
 }
@@ -107,6 +119,7 @@ pub struct SandboxPolicy {
     wall_clock: bool,
     random: bool,
     tools: BTreeSet<ToolName>,
+    runtimes: BTreeSet<RuntimeName>,
 }
 
 impl SandboxPolicy {
@@ -121,6 +134,7 @@ impl SandboxPolicy {
             wall_clock: false,
             random: false,
             tools: BTreeSet::new(),
+            runtimes: BTreeSet::new(),
         }
     }
 
@@ -166,6 +180,17 @@ impl SandboxPolicy {
     pub fn allow_tool(mut self, tool: ToolName) -> Self {
         self.tools.insert(tool);
         self
+    }
+
+    /// Permite ejecutar scripts con el runtime `runtime` (que el operador debe tener instalado).
+    #[must_use]
+    pub fn allow_runtime(mut self, runtime: RuntimeName) -> Self {
+        self.runtimes.insert(runtime);
+        self
+    }
+
+    pub fn runtimes_allowed(&self) -> &BTreeSet<RuntimeName> {
+        &self.runtimes
     }
 
     pub fn limits(&self) -> &LimitPolicy {
@@ -244,6 +269,21 @@ impl SandboxPolicy {
                 max: max.max_stdin_bytes,
             });
         }
+        if let Program::Script(script) = &request.program {
+            if !self.runtimes.contains(&script.runtime) {
+                violations.push(PolicyViolation::RuntimeNotAllowed {
+                    runtime: script.runtime.clone(),
+                });
+            }
+            if script.source.is_empty() {
+                violations.push(PolicyViolation::EmptySource);
+            } else if script.source.len() > max.max_source_bytes {
+                violations.push(PolicyViolation::SourceTooLarge {
+                    bytes: script.source.len(),
+                    max: max.max_source_bytes,
+                });
+            }
+        }
         if !request.files.is_empty() && request.capabilities.workspace.is_none() {
             violations.push(PolicyViolation::FilesWithoutWorkspace);
         }
@@ -288,6 +328,11 @@ impl SandboxPolicy {
             .iter()
             .chain(caps.mounts.iter().map(|mount| &mount.guest))
             .collect();
+        violations.extend(guests.iter().filter(|path| overlaps_reserved(path)).map(|path| {
+            PolicyViolation::ReservedPath {
+                path: (*path).clone(),
+            }
+        }));
         for (i, first) in guests.iter().enumerate() {
             for second in &guests[i + 1..] {
                 if first.overlaps(second) {
@@ -359,7 +404,7 @@ mod tests {
                 subject: Subject::parse("agent-1").unwrap(),
             },
             correlation: None,
-            module: ModuleDigest::parse(&"a".repeat(64)).unwrap(),
+            program: Program::Module(ModuleDigest::parse(&"a".repeat(64)).unwrap()),
             args: vec!["main".into()],
             stdin: Vec::new(),
             files,
@@ -602,6 +647,63 @@ mod tests {
                 }]
             ),
             "{violations:?}"
+        );
+    }
+
+    fn script(runtime: &str, source: &str) -> ExecutionRequest {
+        ExecutionRequest {
+            program: Program::Script(crate::program::Script {
+                runtime: RuntimeName::parse(runtime).unwrap(),
+                source: crate::program::SourceCode::new(source.as_bytes().to_vec()),
+            }),
+            args: Vec::new(),
+            ..request(CapabilityRequest::default())
+        }
+    }
+
+    #[test]
+    fn runtimes_are_denied_by_default() {
+        let policy = SandboxPolicy::deny_all(limits());
+        assert_eq!(
+            policy.authorize(&script("python", "print(1)")).unwrap_err(),
+            vec![PolicyViolation::RuntimeNotAllowed {
+                runtime: RuntimeName::parse("python").unwrap()
+            }]
+        );
+        let allowed = policy.allow_runtime(RuntimeName::parse("python").unwrap());
+        assert!(allowed.authorize(&script("python", "print(1)")).is_ok());
+    }
+
+    #[test]
+    fn scripts_must_be_non_empty_and_bounded() {
+        let policy = SandboxPolicy::deny_all(limits())
+            .allow_runtime(RuntimeName::parse("python").unwrap())
+            .with_input_limits(InputLimits {
+                max_source_bytes: 4,
+                ..InputLimits::default()
+            });
+        assert_eq!(
+            policy.authorize(&script("python", "")).unwrap_err(),
+            vec![PolicyViolation::EmptySource]
+        );
+        assert_eq!(
+            policy.authorize(&script("python", "print(1)")).unwrap_err(),
+            vec![PolicyViolation::SourceTooLarge { bytes: 8, max: 4 }]
+        );
+    }
+
+    #[test]
+    fn nothing_can_be_mounted_over_the_runtime_root() {
+        let policy = SandboxPolicy::deny_all(limits()).allow_workspace();
+        let caps = CapabilityRequest {
+            workspace: Some(GuestPath::parse("/runtime/src").unwrap()),
+            ..CapabilityRequest::default()
+        };
+        assert_eq!(
+            policy.authorize(&request(caps)).unwrap_err(),
+            vec![PolicyViolation::ReservedPath {
+                path: GuestPath::parse("/runtime/src").unwrap()
+            }]
         );
     }
 }

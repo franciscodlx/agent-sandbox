@@ -33,21 +33,23 @@ crates/
 │   ├── capability.rs       GuestPath, RelativePath, VolumeName, Access, EnvName/EnvValue, ToolName, Grant
 │   ├── limits.rs           ResourceLimits, LimitPolicy (defaults ≤ ceiling ≤ ABSOLUTE_MAX)
 │   ├── policy.rs           SandboxPolicy::authorize → Authorization | Vec<PolicyViolation>
-│   ├── execution.rs        ExecutionRequest (args, stdin, archivos de entrada), ExecutionId
+│   ├── execution.rs        ExecutionRequest (programa, args, stdin, archivos de entrada), ExecutionId
+│   ├── program.rs          Program = Module | Script {runtime, source}; RuntimeName; /runtime reservada
 │   ├── files.rs            FileSet (Debug sin contenido)
 │   └── outcome.rs          Termination, Trap, BoundedBuffer, Artifacts, ResourceUsage
 ├── sandbox-application/    casos de uso + puertos
 │   ├── ports.rs            WasmEngine, ModuleRepository, PolicyRepository, ExecutionJournal, IdGenerator, ToolGateway,
-│   │                       AdmissionControl
+│   │                       AdmissionControl, RuntimeCatalog
 │   ├── tools.rs            ToolSession: presupuesto → forma → concesión → ToolRequested → gateway → ToolCompleted
 │   ├── upload_module.rs    tamaño → validación del binario → almacén → auditoría
-│   ├── run_in_sandbox.rs   política → módulo → admisión (o Throttled) → Started → motor (con ToolSession) → Finished
+│   ├── run_in_sandbox.rs   política → módulo o intérprete del runtime → admisión (o Throttled) → Started → motor (con ToolSession) → Finished
 │   └── describe_policy.rs  qué puede pedir el tenant
 ├── sandbox-infrastructure/ adaptadores
 │   ├── config.rs           TOML validado (deny_unknown_fields) → SandboxConfig + StaticPolicies (ADR 0007)
 │   ├── adapters/           FsModuleRepository (sha256, atómico), JsonlJournal (sin contenido), UuidIds,
 │   │                       McpGatewayTools (client_credentials por tenant, tools/call, ADR 0009),
-│   │                       SemaphoreAdmission (cupo por tenant + global, espera acotada, ADR 0010)
+│   │                       SemaphoreAdmission (cupo por tenant + global, espera acotada, ADR 0010),
+│   │                       InstalledRuntimes (intérpretes verificados por sha256, ADR 0011)
 │   ├── telemetry.rs        tracing + OTLP, Prometheus, MeteredJournal (métricas derivadas de la bitácora)
 │   └── wasm/               WasmtimeEngine (implementa WasmEngine, ADR 0005)
         ├── engine.rs       compilar (lista blanca + instrumentación), Store por ejecución, clasificación, pool
@@ -55,7 +57,8 @@ crates/
         ├── instrument.rs   reescritura del módulo: shims alrededor de escrituras WASI (ADR 0006)
         ├── disk_quota.rs   agent_sandbox::{admit_write, verify_disk, fd_replaced}: cuota antes de escribir
         ├── tools.rs        ABI del invitado agent_sandbox_tools::{call, read_result} → ToolSession
-        ├── filesystem.rs   volúmenes del tenant, espacio de trabajo efímero, medición, artefactos
+        ├── filesystem.rs   volúmenes del tenant, espacio de trabajo efímero, medición, artefactos,
+        │                   script y archivos del runtime de solo lectura bajo /runtime
         ├── state.rs        GuestState: WASI + limitador + disco + sesión de herramientas de UNA ejecución
         ├── limiter.rs      ResourceLimiter: memoria (interrumpe), tablas, una instancia
         ├── output.rs       stdout/stderr acotados que nunca fallan (BoundedBuffer)
@@ -91,7 +94,8 @@ WasmtimeEngine::execute(Job)
   2. digest recalculado = digest del trabajo · caché por digest; si falla: analizar · importaciones ⊆
      WASI p1 + agent_sandbox_tools · instrumentar escrituras · compilar (spawn_blocking) · exporta _start
   3. sistema de archivos (spawn_blocking): espacio de trabajo con archivos de entrada (fd 3),
-     volúmenes del tenant <raíz>/tenant-<hex> en el orden pedido; línea base de disco
+     volúmenes del tenant <raíz>/tenant-<hex> en el orden pedido; si es un script, su directorio
+     y los assets del runtime (solo lectura, bajo /runtime); línea base de disco
   4. WasiCtx: args, stdin, stdout/stderr acotados, solo env concedido, preaperturas concedidas,
      reloj virtual y azar con semilla salvo capacidad; sin red
   5. Store nuevo (ranura del pool si está activo): limitador de memoria, combustible, presupuesto de
@@ -126,6 +130,10 @@ WasmtimeEngine::execute(Job)
 | Una herramienta sale solo si la política la permite **y** el run la pidió | `ToolSession` + `Grant` + tests |
 | Ninguna llamada a herramienta sin auditoría previa | `ToolRequested` antes del gateway + test |
 | Un módulo no puede sondear herramientas en bucle | Todo intento cuenta contra `limits.tool_calls` |
+| Un intérprete instalado es exactamente el fijado | sha256 en la config, verificado al arrancar y en `check-config` |
+| Nada del agente se monta sobre `/runtime`; el script y la biblioteca son de solo lectura | `ReservedPath` en la política + preaperturas `ReadOnly` + test |
+| El agente no redirige al intérprete a otra biblioteca | El `env` del runtime prevalece sobre el del agente + test |
+| El código de un script no queda en la bitácora | Solo runtime, tamaño y SHA-256 + test |
 | La caché nunca ejecuta otro código que el de los bytes del trabajo | Digest recalculado en cada ejecución + test |
 | Un tenant no acapara el host | `SemaphoreAdmission`: cupo por tenant antes que el global |
 | Una petición inválida no ocupa cupo | Admisión después de la política y del módulo + test |
@@ -146,3 +154,4 @@ WasmtimeEngine::execute(Job)
 - [ADR 0008](adr/0008-integracion-con-el-mcp-gateway.md) — Integración con el gateway: topología, secretos en Vault, riesgo, auditoría cruzada.
 - [ADR 0009](adr/0009-herramientas-desde-el-invitado.md) — Herramientas desde el invitado: ABI `agent_sandbox_tools`, `ToolSession`, cliente de servicio por tenant (sin delegación del usuario aún).
 - [ADR 0010](adr/0010-rendimiento-y-operacion.md) — Caché de módulos compilados, pool de instancias, control de admisión y observabilidad (OTLP + Prometheus).
+- [ADR 0011](adr/0011-runtimes-de-lenguaje.md) — Runtimes de lenguaje: intérpretes WASI del operador (Python, JavaScript), scripts del agente, `/runtime` reservada.

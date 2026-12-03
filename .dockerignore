@@ -6,3 +6,7 @@ examples
 ops
 *.md
 .env*
+runtimes/*
+!runtimes/runtimes.lock
+.data
+.demo

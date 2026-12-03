@@ -13,13 +13,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sandbox_application::ports::{PolicyRepository, PortError};
 use sandbox_domain::{
-    Access, EnvName, InputLimits, LimitPolicy, ResourceLimits, SandboxPolicy, TenantId, ToolName, VolumeName,
+    Access, EnvName, GuestPath, InputLimits, LimitPolicy, ModuleDigest, ResourceLimits, RuntimeName,
+    SandboxPolicy, TenantId, ToolName, VolumeName,
 };
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::adapters::{AdmissionSettings, GatewaySettings, Secret, ServiceClient};
-use crate::wasm::{EngineSettings, PoolingSettings, VolumeSettings};
+use crate::adapters::{AdmissionSettings, GatewaySettings, RuntimeDefinition, Secret, ServiceClient};
+use crate::wasm::{EngineSettings, PoolingSettings, RuntimeSettings, VolumeSettings};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -57,8 +58,32 @@ struct FileConfig {
     /// Salida a las herramientas del MCP Gateway (ADR 0009). Sin esta sección, ningún tenant
     /// puede tener herramientas permitidas.
     gateway: Option<GatewaySection>,
+    /// Runtimes de lenguaje (ADR 0011).
+    #[serde(default)]
+    runtimes: Vec<RuntimeSection>,
     #[serde(default)]
     tenants: Vec<TenantSection>,
+}
+
+/// Un intérprete WASI instalado por el operador (`scripts/fetch-runtimes.sh`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeSection {
+    name: String,
+    version: String,
+    /// Ruta del `.wasm` en el host.
+    module: PathBuf,
+    /// SHA-256 esperado (hex): si el archivo no coincide, no arranca.
+    sha256: String,
+    /// `argv` antes de la ruta del script.
+    argv: Vec<String>,
+    /// Dónde ve el intérprete el script (bajo `/runtime`).
+    source: String,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    /// Directorios de solo lectura: `"/runtime/lib" = "<ruta en el host>"`.
+    #[serde(default)]
+    assets: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,6 +245,9 @@ struct CapabilitiesSection {
     env: Vec<String>,
     #[serde(default)]
     tools: Vec<String>,
+    /// Runtimes de lenguaje que el tenant puede usar (deben estar en `[[runtimes]]`).
+    #[serde(default)]
+    runtimes: Vec<String>,
     /// `volumen = "ro" | "rw"`: acceso máximo.
     #[serde(default)]
     volumes: BTreeMap<String, AccessValue>,
@@ -241,6 +269,8 @@ struct InputSection {
     max_stdin_kib: usize,
     max_files: usize,
     max_files_kib: usize,
+    #[serde(default = "default_max_source_kib")]
+    max_source_kib: usize,
 }
 
 fn default_listen() -> String {
@@ -257,6 +287,9 @@ fn default_data_dir() -> PathBuf {
 }
 fn default_true() -> bool {
     true
+}
+fn default_max_source_kib() -> usize {
+    256
 }
 fn default_max_concurrent() -> usize {
     16
@@ -322,6 +355,8 @@ pub struct SandboxConfig {
     pub admission: AdmissionSettings,
     /// Dónde servir `/metrics`; `None` = no se sirven.
     pub metrics_listen: Option<SocketAddr>,
+    /// Intérpretes a cargar y verificar al arrancar (sus archivos ya están en `engine.runtimes`).
+    pub runtimes: Vec<RuntimeDefinition>,
 }
 
 impl SandboxConfig {
@@ -378,7 +413,8 @@ impl SandboxConfig {
         let service_token_hashes = token_hashes(&file.server.service_token_sha256, extra_token_hashes)?;
 
         let data_dir = resolve(&file.storage.data_dir);
-        let engine = engine_settings(&file.engine, &data_dir, &resolve)?;
+        let mut engine = engine_settings(&file.engine, &data_dir, &resolve)?;
+        let runtimes = runtime_definitions(&file.runtimes, &resolve, &mut engine)?;
         let metrics_listen = file
             .server
             .metrics_listen
@@ -393,7 +429,7 @@ impl SandboxConfig {
             policies: by_tenant,
             clients,
             per_tenant,
-        } = tenants(&file, &engine.volumes, env)?;
+        } = tenants(&file, &engine.volumes, &engine.runtimes, env)?;
         let admission = admission_settings(&file.admission, per_tenant)?;
         check_pooling(&engine, &admission, &by_tenant)?;
         let gateway = file
@@ -415,8 +451,72 @@ impl SandboxConfig {
             gateway,
             admission,
             metrics_listen,
+            runtimes,
         })
     }
+}
+
+/// Valida `[[runtimes]]`: nombres únicos, hash fijado, y todo lo que ve el invitado bajo
+/// `/runtime` sin solaparse. Los archivos del runtime van a `engine.runtimes`.
+fn runtime_definitions(
+    sections: &[RuntimeSection],
+    resolve: &dyn Fn(&Path) -> PathBuf,
+    engine: &mut EngineSettings,
+) -> Result<Vec<RuntimeDefinition>, ConfigError> {
+    let mut definitions = Vec::new();
+    for section in sections {
+        let in_runtime = |e: String| invalid(format!("runtime '{}': {e}", section.name));
+        let name = RuntimeName::parse(&section.name).map_err(|e| in_runtime(e.to_string()))?;
+        let sha256 = ModuleDigest::parse(&section.sha256).map_err(|e| in_runtime(e.to_string()))?;
+        let reserved = |raw: &str| -> Result<GuestPath, ConfigError> {
+            let path = GuestPath::parse(raw).map_err(|e| in_runtime(e.to_string()))?;
+            if sandbox_domain::program::is_reserved(&path) && path.as_str() != sandbox_domain::RUNTIME_ROOT {
+                Ok(path)
+            } else {
+                Err(in_runtime(format!(
+                    "{raw} debe estar bajo {}/",
+                    sandbox_domain::RUNTIME_ROOT
+                )))
+            }
+        };
+        let source_path = reserved(&section.source)?;
+        let source_dir = section
+            .source
+            .rsplit_once('/')
+            .map_or_else(String::new, |(dir, _)| dir.to_owned());
+        let source_dir = reserved(&source_dir)?;
+        let mut guest_paths = vec![source_dir];
+        let mut assets = Vec::new();
+        for (guest, host) in &section.assets {
+            let guest = reserved(guest)?;
+            if guest_paths.iter().any(|other| other.overlaps(&guest)) {
+                return Err(in_runtime(format!("{guest} se solapa con otra ruta del runtime")));
+            }
+            guest_paths.push(guest.clone());
+            assets.push((guest, resolve(host)));
+        }
+        if section.argv.is_empty() {
+            return Err(in_runtime(
+                "argv no puede estar vacío (argv[0] es el intérprete)".into(),
+            ));
+        }
+        let settings = RuntimeSettings {
+            assets,
+            env: section.env.clone().into_iter().collect(),
+        };
+        if engine.runtimes.insert(name.clone(), settings).is_some() {
+            return Err(in_runtime("duplicado".into()));
+        }
+        definitions.push(RuntimeDefinition {
+            name,
+            version: section.version.clone(),
+            module: resolve(&section.module),
+            sha256,
+            argv: section.argv.clone(),
+            source_path,
+        });
+    }
+    Ok(definitions)
 }
 
 fn token_hashes(in_file: &[String], extra: &[String]) -> Result<Vec<[u8; 32]>, ConfigError> {
@@ -478,7 +578,12 @@ struct Tenants {
     per_tenant: BTreeMap<TenantId, usize>,
 }
 
-fn tenants(file: &FileConfig, volumes: &VolumeSettings, env: &ConfigEnv<'_>) -> Result<Tenants, ConfigError> {
+fn tenants(
+    file: &FileConfig,
+    volumes: &VolumeSettings,
+    runtimes: &BTreeMap<RuntimeName, RuntimeSettings>,
+    env: &ConfigEnv<'_>,
+) -> Result<Tenants, ConfigError> {
     let mut out = Tenants {
         policies: BTreeMap::new(),
         clients: BTreeMap::new(),
@@ -487,7 +592,7 @@ fn tenants(file: &FileConfig, volumes: &VolumeSettings, env: &ConfigEnv<'_>) -> 
     for tenant in &file.tenants {
         let id = TenantId::parse(&tenant.id).map_err(|e| invalid(e.to_string()))?;
         let in_tenant = |e: String| invalid(format!("tenant '{}': {e}", tenant.id));
-        let policy = tenant_policy(tenant, volumes).map_err(in_tenant)?;
+        let policy = tenant_policy(tenant, volumes, runtimes).map_err(in_tenant)?;
         if let Some(client) = service_client(tenant, file.gateway.is_some(), env).map_err(in_tenant)? {
             out.clients.insert(id.clone(), client);
         }
@@ -614,7 +719,11 @@ fn service_client(
     }))
 }
 
-fn tenant_policy(tenant: &TenantSection, volumes: &VolumeSettings) -> Result<SandboxPolicy, String> {
+fn tenant_policy(
+    tenant: &TenantSection,
+    volumes: &VolumeSettings,
+    runtimes: &BTreeMap<RuntimeName, RuntimeSettings>,
+) -> Result<SandboxPolicy, String> {
     let limits = LimitPolicy::new(tenant.limits.defaults.into(), tenant.limits.ceiling.into())
         .map_err(|e| e.to_string())?;
     let caps = &tenant.capabilities;
@@ -626,6 +735,7 @@ fn tenant_policy(tenant: &TenantSection, volumes: &VolumeSettings) -> Result<San
             max_stdin_bytes: input.max_stdin_kib.saturating_mul(1024),
             max_files: input.max_files,
             max_files_bytes: input.max_files_kib.saturating_mul(1024),
+            max_source_bytes: input.max_source_kib.saturating_mul(1024),
         });
     }
     for (name, access) in &caps.volumes {
@@ -641,6 +751,13 @@ fn tenant_policy(tenant: &TenantSection, volumes: &VolumeSettings) -> Result<San
     }
     for name in &caps.env {
         policy = policy.allow_env(EnvName::parse(name).map_err(|e| e.to_string())?);
+    }
+    for name in &caps.runtimes {
+        let runtime = RuntimeName::parse(name).map_err(|e| e.to_string())?;
+        if !runtimes.contains_key(&runtime) {
+            return Err(format!("el runtime '{name}' no está en [[runtimes]]"));
+        }
+        policy = policy.allow_runtime(runtime);
     }
     for name in &caps.tools {
         policy = policy.allow_tool(ToolName::parse(name).map_err(|e| e.to_string())?);
@@ -858,5 +975,62 @@ gateway_client = { client_id = "svc-sandbox-acme", client_secret_env = "ACME_SEC
         let text = config(&format!("{ACME}max_concurrent = 2\n"));
         let loaded = SandboxConfig::parse(&text, Path::new(".")).unwrap();
         assert_eq!(loaded.admission.per_tenant[&TenantId::parse("acme").unwrap()], 2);
+    }
+
+    const RUNTIME: &str = r#"
+[[runtimes]]
+name = "python"
+version = "3.15.2"
+module = "runtimes/python/python.wasm"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+argv = ["python", "-I"]
+source = "/runtime/src/main.py"
+env = { PYTHONHOME = "/runtime" }
+assets = { "/runtime/lib" = "runtimes/python/lib" }
+"#;
+
+    #[test]
+    fn runtimes_are_declared_once_and_granted_per_tenant() {
+        let acme = ACME.replace(
+            "capabilities = { workspace = true,",
+            "capabilities = { runtimes = [\"python\"], workspace = true,",
+        );
+        let loaded =
+            SandboxConfig::parse(&config(&format!("{RUNTIME}{acme}")), Path::new("/etc/sbx")).unwrap();
+
+        let definition = &loaded.runtimes[0];
+        assert_eq!(
+            definition.module,
+            Path::new("/etc/sbx/runtimes/python/python.wasm")
+        );
+        assert_eq!(definition.source_path.as_str(), "/runtime/src/main.py");
+        let settings = &loaded.engine.runtimes[&definition.name];
+        assert_eq!(settings.assets[0].1, Path::new("/etc/sbx/runtimes/python/lib"));
+        assert_eq!(settings.env, [("PYTHONHOME".to_owned(), "/runtime".to_owned())]);
+        let policy = loaded.policies.0[&TenantId::parse("acme").unwrap()].clone();
+        assert!(policy.runtimes_allowed().contains(&definition.name));
+    }
+
+    #[test]
+    fn runtime_files_must_live_under_the_reserved_root() {
+        for (from, to) in [
+            ("source = \"/runtime/src/main.py\"", "source = \"/src/main.py\""),
+            ("\"/runtime/lib\" = ", "\"/usr/lib\" = "),
+            ("\"/runtime/lib\" = ", "\"/runtime/src/lib\" = "),
+            ("argv = [\"python\", \"-I\"]", "argv = []"),
+        ] {
+            let broken = RUNTIME.replace(from, to);
+            assert!(
+                SandboxConfig::parse(&config(&format!("{broken}{ACME}")), Path::new(".")).is_err(),
+                "{to} debería rechazarse"
+            );
+        }
+        let unknown = ACME.replace(
+            "capabilities = { workspace = true,",
+            "capabilities = { runtimes = [\"ruby\"], workspace = true,",
+        );
+        let error =
+            SandboxConfig::parse(&config(&format!("{RUNTIME}{unknown}")), Path::new(".")).unwrap_err();
+        assert!(error.to_string().contains("[[runtimes]]"), "{error}");
     }
 }

@@ -47,6 +47,30 @@ module_cache_entries = 64            # módulos compilados en memoria (0 = compi
 [engine.volumes]
 poemas = "../examples/data/volumes/poemas"
 
+# ---------- Runtimes de lenguaje (ADR 0011) ----------
+# Intérpretes WASI instalados por el operador (scripts/fetch-runtimes.sh, fijados en
+# runtimes/runtimes.lock). El sha256 es el del .wasm: si el archivo cambia, no arranca. El agente
+# envía solo el código (`run` con `script`); todo lo del runtime vive, de solo lectura, en /runtime.
+
+[[runtimes]]
+name = "python"
+version = "3.15.2"
+module = "../runtimes/python/python.wasm"
+sha256 = "dd076791fb6d1286a5dfe105852dfb3367e10562de68ca0a618e615625cdf636"
+# -s: sin site-packages del usuario · -B: no escribe .pyc (la biblioteca es de solo lectura)
+argv = ["python", "-s", "-B"]
+source = "/runtime/src/main.py"
+env = { PYTHONHOME = "/runtime", PYTHONSAFEPATH = "1", PYTHONUTF8 = "1", PYTHONDONTWRITEBYTECODE = "1" }
+assets = { "/runtime/lib" = "../runtimes/python/lib" }
+
+[[runtimes]]
+name = "javascript"
+version = "quickjs-ng 0.18.0"
+module = "../runtimes/javascript/qjs-wasi.wasm"
+sha256 = "2c218412cb8b17e46ee91bea7556ec38f5b9b6bd6312fddd3ceeed14aa71eaaa"
+argv = ["qjs"]
+source = "/runtime/src/main.js"
+
 # ---------- Tenants ----------
 # Todo lo no listado está denegado. Pedir de más es un error (no se recorta).
 
@@ -60,6 +84,7 @@ random = true
 wall_clock = false
 env = ["LANG", "TZ"]
 volumes = { poemas = "ro" }
+runtimes = ["python", "javascript"]
 # tools = ["finance.get_invoice"]             # requiere [gateway] y:
 # [tenants.gateway_client]
 # client_id = "svc-agent-sandbox-acme"

@@ -6,6 +6,8 @@
 //!
 //! - LRU acotado por número de entradas (0 = sin caché).
 //! - Solo se guardan módulos válidos: un rechazo se recalcula (y vuelve a rechazarse).
+//! - Los intérpretes de los runtimes se **fijan** (`pin`): no ocupan cupo ni se desalojan
+//!   (compilar Python lleva segundos).
 //! - Compartida entre tenants: un `Module` es código inmutable, sin estado de ninguna ejecución.
 //!   Quien obtiene un acierto ya tenía los mismos bytes.
 
@@ -26,6 +28,8 @@ pub(crate) struct ModuleCache {
 struct State {
     /// Módulo y "reloj" del último uso.
     entries: HashMap<ModuleDigest, (Module, u64)>,
+    /// Fuera del LRU: nunca se desalojan.
+    pinned: HashMap<ModuleDigest, Module>,
     clock: u64,
 }
 
@@ -45,10 +49,14 @@ impl ModuleCache {
 
     /// Módulo compilado de `digest`, si está. Cuenta el acierto o el fallo.
     pub(crate) fn get(&self, digest: &ModuleDigest) -> Option<Module> {
+        let mut state = self.lock();
+        if let Some(module) = state.pinned.get(digest) {
+            counter!("sandbox_module_cache_total", "result" => "hit").increment(1);
+            return Some(module.clone());
+        }
         if self.capacity == 0 {
             return None;
         }
-        let mut state = self.lock();
         state.clock += 1;
         let now = state.clock;
         let found = state.entries.get_mut(digest).map(|(module, used)| {
@@ -84,6 +92,13 @@ impl ModuleCache {
         gauge!("sandbox_module_cache_entries").set(state.entries.len() as f64);
     }
 
+    /// Guarda `module` fuera del LRU (siempre, aunque la caché esté desactivada).
+    pub(crate) fn pin(&self, digest: ModuleDigest, module: Module) {
+        let mut state = self.lock();
+        state.entries.remove(&digest);
+        state.pinned.insert(digest, module);
+    }
+
     #[cfg(test)]
     fn contains(&self, digest: &ModuleDigest) -> bool {
         self.lock().entries.contains_key(digest)
@@ -116,6 +131,19 @@ mod tests {
         assert!(cache.contains(&digest('a')));
         assert!(!cache.contains(&digest('b')), "b era la menos usada");
         assert!(cache.contains(&digest('c')));
+    }
+
+    #[test]
+    fn pinned_modules_survive_eviction_and_a_disabled_cache() {
+        let cache = ModuleCache::new(1);
+        cache.pin(digest('e'), module());
+        cache.insert(digest('a'), module());
+        cache.insert(digest('b'), module());
+        assert!(cache.get(&digest('e')).is_some());
+
+        let disabled = ModuleCache::new(0);
+        disabled.pin(digest('e'), module());
+        assert!(disabled.get(&digest('e')).is_some());
     }
 
     #[test]

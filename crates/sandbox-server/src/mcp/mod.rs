@@ -62,7 +62,7 @@ impl SandboxTools {
 
     #[tool(
         name = "describe_policy",
-        description = "Muestra qué puede pedir tu tenant en `run`: límites por defecto y máximos, volúmenes y su acceso, si hay espacio de trabajo, variables de entorno permitidas, reloj y aleatoriedad reales. Consúltala antes de pedir capacidades.",
+        description = "Muestra qué puede pedir tu tenant en `run`: límites por defecto y máximos, volúmenes y su acceso, si hay espacio de trabajo, variables de entorno permitidas, reloj y aleatoriedad reales, herramientas y runtimes de lenguaje (con versión). Consúltala antes de pedir capacidades.",
         annotations(
             title = "Política del sandbox",
             read_only_hint = true,
@@ -73,8 +73,8 @@ impl SandboxTools {
     async fn describe_policy(&self, meta: RequestMetaObject) -> ToolResult {
         let outcome = async {
             let principal = caller_from(&meta)?.principal;
-            let policy = self.services.describe.describe(&principal).await?;
-            Ok::<_, ToolFailure>(PolicyOutput::new(&principal, &policy))
+            let view = self.services.describe.describe(&principal).await?;
+            Ok::<_, ToolFailure>(PolicyOutput::new(&principal, &view))
         };
         Ok(respond(outcome.await))
     }
@@ -129,7 +129,7 @@ impl SandboxTools {
 
     #[tool(
         name = "run",
-        description = "Ejecuta un módulo subido en un sandbox aislado (sin red). Todo se niega por defecto: pide solo las capacidades que necesitas (espacio de trabajo con archivos de entrada, volúmenes, env, reloj/azar reales) dentro de tu política. Agotar un límite o un trap NO es un error: llega en `termination`. Los archivos nuevos del espacio de trabajo vuelven en `artifacts`.",
+        description = "Ejecuta en un sandbox aislado (sin red) un módulo subido (`module`) o código fuente para un runtime de lenguaje (`script: {runtime, source}`, p. ej. Python o JavaScript, sin subir nada). Todo se niega por defecto: pide solo las capacidades que necesitas (espacio de trabajo con archivos de entrada, volúmenes, env, reloj/azar reales) dentro de tu política. Agotar un límite o un trap NO es un error: llega en `termination`. Los archivos nuevos del espacio de trabajo vuelven en `artifacts`.",
         annotations(
             title = "Ejecutar en el sandbox",
             read_only_hint = false,
@@ -181,6 +181,6 @@ impl SandboxTools {
 #[allow(clippy::unused_async_trait_impl)]
 #[tool_handler(
     name = "agent-sandbox",
-    instructions = "Sandbox para ejecutar código generado por agentes como WebAssembly aislado. Flujo: `describe_policy` → `upload_module` (base64) → `run` con el digest. Sin red; capacidades explícitas; límites de CPU, memoria, tiempo, salida y disco."
+    instructions = "Sandbox para ejecutar código generado por agentes como WebAssembly aislado. Flujo: `describe_policy` → `run` con `script` (Python/JavaScript) o `upload_module` (base64) → `run` con el digest. Sin red; capacidades explícitas; límites de CPU, memoria, tiempo, salida y disco."
 )]
 impl ServerHandler for SandboxTools {}

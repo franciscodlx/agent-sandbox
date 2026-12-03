@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use sandbox_infrastructure::SandboxConfig;
 use sandbox_infrastructure::telemetry::{TelemetryConfig, TelemetryGuard, init_tracing, install_prometheus};
+use sandbox_infrastructure::{InstalledRuntimes, SandboxConfig};
 use sandbox_server::auth::{ServiceTokens, hash_token};
 use sandbox_server::{MCP_PATH, http_settings, metrics_router, router, services};
 
@@ -179,7 +179,7 @@ async fn main() -> ExitCode {
             Ok(_guard) => serve(&config, listen).await,
             Err(error) => Err(error),
         },
-        Command::CheckConfig { config } => load(&config).map(|loaded| {
+        Command::CheckConfig { config } => load(&config).and_then(|loaded| {
             println!(
                 "✓ configuración válida: {} tenant(s), escucha en {}",
                 loaded.policies.tenants().len(),
@@ -201,6 +201,17 @@ async fn main() -> ExitCode {
                 ),
                 None => println!("  sin [gateway]: ninguna herramienta disponible"),
             }
+            // Los intérpretes se leen y se comparan con su sha256 fijado, como al arrancar.
+            InstalledRuntimes::load(&loaded.runtimes).map_err(|e| e.0)?;
+            for runtime in &loaded.runtimes {
+                println!(
+                    "  runtime {} {} ✓ sha256 verificado ({})",
+                    runtime.name,
+                    runtime.version,
+                    runtime.module.display()
+                );
+            }
+            Ok(())
         }),
         Command::Healthcheck { listen } => healthcheck(listen),
         Command::Token {

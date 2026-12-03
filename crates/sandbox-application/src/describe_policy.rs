@@ -5,7 +5,7 @@ use std::sync::Arc;
 use sandbox_domain::{Principal, SandboxPolicy};
 use thiserror::Error;
 
-use crate::ports::{PolicyRepository, PortError};
+use crate::ports::{PolicyRepository, PortError, RuntimeCatalog, RuntimeInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DescribeError {
@@ -15,9 +15,18 @@ pub enum DescribeError {
     Port(#[from] PortError),
 }
 
+/// La política del tenant y los runtimes que de verdad puede usar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyView {
+    pub policy: SandboxPolicy,
+    /// Permitidos por la política **e** instalados, con su versión.
+    pub runtimes: Vec<RuntimeInfo>,
+}
+
 #[derive(Clone)]
 pub struct DescribePolicy {
     policies: Arc<dyn PolicyRepository>,
+    runtimes: Arc<dyn RuntimeCatalog>,
 }
 
 impl std::fmt::Debug for DescribePolicy {
@@ -27,14 +36,23 @@ impl std::fmt::Debug for DescribePolicy {
 }
 
 impl DescribePolicy {
-    pub fn new(policies: Arc<dyn PolicyRepository>) -> Self {
-        Self { policies }
+    pub fn new(policies: Arc<dyn PolicyRepository>, runtimes: Arc<dyn RuntimeCatalog>) -> Self {
+        Self { policies, runtimes }
     }
 
-    pub async fn describe(&self, principal: &Principal) -> Result<SandboxPolicy, DescribeError> {
-        self.policies
+    pub async fn describe(&self, principal: &Principal) -> Result<PolicyView, DescribeError> {
+        let policy = self
+            .policies
             .policy_for(&principal.tenant)
             .await?
-            .ok_or(DescribeError::NoPolicy)
+            .ok_or(DescribeError::NoPolicy)?;
+        let runtimes = self
+            .runtimes
+            .installed()
+            .await?
+            .into_iter()
+            .filter(|runtime| policy.runtimes_allowed().contains(&runtime.name))
+            .collect();
+        Ok(PolicyView { policy, runtimes })
     }
 }

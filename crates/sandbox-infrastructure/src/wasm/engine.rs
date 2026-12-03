@@ -2,7 +2,7 @@
 //! capacidades concedidas, y los límites del ADR 0004 (más disco, ADR 0006). Módulos compilados
 //! en caché por digest y, opcionalmente, instancias desde un pool preasignado (ADR 0010).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use sandbox_application::ports::{EngineError, Job, ModuleBytes, ModuleRejected, 
 use sandbox_application::tools::ToolSession;
 use sandbox_domain::{
     Artifacts, ExecutionId, ExecutionOutcome, FileSet, LimitKind, ModuleDigest, Principal, ResourceLimits,
-    ResourceUsage, Subject, TenantId, Termination, Trap,
+    ResourceUsage, RuntimeName, Subject, TenantId, Termination, Trap,
 };
 use tracing::Instrument as _;
 use wasmtime::{
@@ -30,7 +30,7 @@ use wasmtime_wasi::{I32Exit, WasiCtxBuilder};
 use super::cache::ModuleCache;
 use super::clock::VirtualClock;
 use super::disk_quota::{self, DiskBudget, DiskQuotaExceeded};
-use super::filesystem::{DiskUsage, PreparedFs, VolumeSettings, measure};
+use super::filesystem::{DiskUsage, PreparedFs, RuntimeSettings, VolumeSettings, measure};
 use super::instrument;
 use super::limiter::{GuestStats, MemoryLimiter};
 use super::output::CappedPipe;
@@ -59,6 +59,8 @@ pub struct EngineSettings {
     pub module_cache_entries: usize,
     /// Instancias desde un pool preasignado en lugar de `mmap` por ejecución. `None` = bajo demanda.
     pub pooling: Option<PoolingSettings>,
+    /// Archivos y entorno de cada runtime de lenguaje instalado (ADR 0011).
+    pub runtimes: BTreeMap<RuntimeName, RuntimeSettings>,
 }
 
 /// Pool de instancias (ADR 0010). Reserva memoria **virtual** para `max_instances` ranuras.
@@ -80,6 +82,7 @@ impl Default for EngineSettings {
             volumes: VolumeSettings::default(),
             module_cache_entries: 64,
             pooling: None,
+            runtimes: BTreeMap::new(),
         }
     }
 }
@@ -166,6 +169,18 @@ impl WasmEngine for WasmtimeEngine {
         Ok(())
     }
 
+    /// Compila y fija el módulo: los intérpretes de los runtimes no compiten con los módulos de
+    /// los tenants en la caché.
+    fn preload(&self, bytes: &[u8]) -> Result<(), ModuleRejected> {
+        let digest = digest_of(bytes);
+        let module = self.inner.compile_timed(bytes).map_err(|error| match error {
+            EngineError::Rejected(rejected) => rejected,
+            other => ModuleRejected(other.to_string()),
+        })?;
+        self.inner.cache.pin(digest, module);
+        Ok(())
+    }
+
     async fn execute(&self, job: Job) -> Result<ExecutionOutcome, EngineError> {
         let span = tracing::info_span!(
             "wasm.execute",
@@ -218,6 +233,14 @@ impl Inner {
         }
     }
 
+    /// Archivos y entorno de un runtime. Un script de un runtime que este motor no conoce no se
+    /// ejecuta sin ellos: el intérprete fallaría de formas confusas.
+    fn runtime(&self, name: &RuntimeName) -> Result<&RuntimeSettings, EngineError> {
+        self.settings.runtimes.get(name).ok_or_else(|| {
+            EngineError::CapabilityUnavailable(format!("el runtime '{name}' no está configurado en el motor"))
+        })
+    }
+
     /// Compila midiendo la duración.
     fn compile_timed(&self, bytes: &[u8]) -> Result<Module, EngineError> {
         let started = Instant::now();
@@ -264,7 +287,11 @@ impl Inner {
 
         let stdout = CappedPipe::new(limits.output_bytes);
         let stderr = CappedPipe::new(limits.output_bytes);
-        let wasi = wasi_context(&job, &fs, &stdout, &stderr)?;
+        let runtime_env = match &job.script {
+            Some(script) => self.runtime(&script.runtime)?.env.clone(),
+            None => Vec::new(),
+        };
+        let wasi = wasi_context(&job, &fs, &runtime_env, &stdout, &stderr)?;
         let stats = GuestStats::new(limits.fuel);
         let guest_state = GuestState {
             wasi,
@@ -349,9 +376,16 @@ impl Inner {
         let tenant = job.tenant.clone();
         let grant = job.authorization.grant().clone();
         let files = job.files.clone();
-        tokio::task::spawn_blocking(move || PreparedFs::prepare(&settings, &tenant, &grant, &files))
-            .await
-            .map_err(internal)?
+        let script = match &job.script {
+            Some(script) => Some((script.clone(), self.runtime(&script.runtime)?.clone())),
+            None => None,
+        };
+        tokio::task::spawn_blocking(move || {
+            let script = script.as_ref().map(|(script, runtime)| (script, runtime));
+            PreparedFs::prepare(&settings, &tenant, &grant, &files, script)
+        })
+        .await
+        .map_err(internal)?
     }
 
     /// Medición final de disco, recolección de artefactos y borrado del espacio de trabajo.
@@ -418,6 +452,7 @@ impl Inner {
 fn wasi_context(
     job: &Job,
     fs: &PreparedFs,
+    runtime_env: &[(String, String)],
     stdout: &CappedPipe,
     stderr: &CappedPipe,
 ) -> Result<WasiP1Ctx, EngineError> {
@@ -428,8 +463,15 @@ fn wasi_context(
         .stdin(MemoryInputPipe::new(job.stdin.clone()))
         .stdout(stdout.clone())
         .stderr(stderr.clone());
+    // Las variables del runtime (p. ej. PYTHONHOME) prevalecen: el agente no puede redirigir
+    // al intérprete a otra biblioteca.
     for (name, value) in grant.env() {
-        builder.env(name.as_str(), value.as_str());
+        if !runtime_env.iter().any(|(reserved, _)| reserved == name.as_str()) {
+            builder.env(name.as_str(), value.as_str());
+        }
+    }
+    for (name, value) in runtime_env {
+        builder.env(name, value);
     }
     if !grant.wall_clock() {
         let clock = VirtualClock::default();

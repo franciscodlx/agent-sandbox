@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sandbox_domain::{
-    Authorization, CorrelationId, ExecutionId, ExecutionOutcome, FileSet, ModuleDigest, PolicyViolation,
-    Principal, SandboxPolicy, TenantId, ToolName,
+    Authorization, CorrelationId, ExecutionId, ExecutionOutcome, FileSet, GuestPath, ModuleDigest,
+    PolicyViolation, Principal, Program, RuntimeName, SandboxPolicy, SourceCode, TenantId, ToolName,
 };
 use thiserror::Error;
 
@@ -70,9 +70,20 @@ pub struct Job {
     /// Archivos iniciales del espacio de trabajo (la política ya validó que hay uno).
     pub files: FileSet,
     pub authorization: Authorization,
+    /// Si es un script: el runtime y dónde debe aparecer el código fuente (ADR 0011).
+    pub script: Option<ScriptJob>,
     /// Única vía del invitado hacia las herramientas: aplica la concesión, el presupuesto y la
     /// auditoría de cada llamada (ADR 0009).
     pub tools: ToolSession,
+}
+
+/// Script listo para el motor: lo coloca, de solo lectura, en `source_path`, y monta los
+/// archivos del runtime que el operador configuró para `runtime`.
+#[derive(Debug, Clone)]
+pub struct ScriptJob {
+    pub runtime: RuntimeName,
+    pub source_path: GuestPath,
+    pub source: SourceCode,
 }
 
 /// Motor de aislamiento (Wasmtime en producción).
@@ -80,6 +91,11 @@ pub struct Job {
 pub trait WasmEngine: Send + Sync {
     /// Valida el binario sin ejecutarlo (formato, features habilitadas).
     fn validate(&self, bytes: &[u8]) -> Result<(), ModuleRejected>;
+    /// Prepara un módulo que se usará a menudo (los intérpretes de los runtimes): el motor puede
+    /// compilarlo por adelantado y conservarlo. Por defecto, igual que [`Self::validate`].
+    fn preload(&self, bytes: &[u8]) -> Result<(), ModuleRejected> {
+        self.validate(bytes)
+    }
     async fn execute(&self, job: Job) -> Result<ExecutionOutcome, EngineError>;
 }
 
@@ -98,14 +114,16 @@ pub enum JournalEntry {
     Denied {
         correlation: Option<CorrelationId>,
         principal: Principal,
-        digest: ModuleDigest,
+        program: Program,
         violations: Vec<PolicyViolation>,
     },
     Started {
         correlation: Option<CorrelationId>,
         id: ExecutionId,
         principal: Principal,
-        digest: ModuleDigest,
+        program: Program,
+        /// El binario que de verdad corre: el módulo pedido o el intérprete del runtime.
+        module: ModuleDigest,
         authorization: Authorization,
     },
     Finished {
@@ -130,7 +148,7 @@ pub enum JournalEntry {
     Throttled {
         correlation: Option<CorrelationId>,
         principal: Principal,
-        digest: ModuleDigest,
+        program: Program,
         reason: Overloaded,
     },
     /// Resultado de una llamada que salió al gateway.
@@ -267,4 +285,44 @@ impl fmt::Debug for AdmissionPermit {
 pub trait AdmissionControl: Send + Sync {
     /// Espera un cupo un tiempo acotado; si no llega, rechaza.
     async fn admit(&self, tenant: &TenantId) -> Result<AdmissionPermit, Overloaded>;
+}
+
+/// Runtime instalado y listo: el intérprete y cómo invocarlo.
+#[derive(Clone)]
+pub struct ResolvedRuntime {
+    pub name: RuntimeName,
+    pub version: String,
+    pub module: ModuleBytes,
+    pub digest: ModuleDigest,
+    /// `argv` del intérprete antes de la ruta del script (p. ej. `["python", "-I"]`).
+    pub argv: Vec<String>,
+    /// Dónde ve el intérprete el script (bajo `/runtime`).
+    pub source_path: GuestPath,
+}
+
+impl fmt::Debug for ResolvedRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedRuntime")
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .field("digest", &self.digest)
+            .field("argv", &self.argv)
+            .field("source_path", &self.source_path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Nombre y versión de un runtime instalado (lo que ve el agente).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeInfo {
+    pub name: RuntimeName,
+    pub version: String,
+}
+
+/// Runtimes de lenguaje que instaló el operador (ADR 0011). Son los mismos para todos los
+/// tenants; la política decide cuáles puede usar cada uno.
+#[async_trait]
+pub trait RuntimeCatalog: Send + Sync {
+    async fn resolve(&self, name: &RuntimeName) -> Result<Option<ResolvedRuntime>, PortError>;
+    async fn installed(&self) -> Result<Vec<RuntimeInfo>, PortError>;
 }

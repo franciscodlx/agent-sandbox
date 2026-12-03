@@ -12,6 +12,7 @@ pub mod limits;
 pub mod module;
 pub mod outcome;
 pub mod policy;
+pub mod program;
 
 pub use capability::{
     Access, CapabilityRequest, EnvName, EnvValue, Grant, GuestPath, InvalidCapability, Mount, RelativePath,
@@ -26,3 +27,4 @@ pub use outcome::{
     Artifacts, BoundedBuffer, CapturedOutput, ExecutionOutcome, ResourceUsage, Termination, Trap,
 };
 pub use policy::{Authorization, InputLimits, PolicyViolation, SandboxPolicy};
+pub use program::{InvalidRuntime, Program, RUNTIME_ROOT, RuntimeName, Script, SourceCode};

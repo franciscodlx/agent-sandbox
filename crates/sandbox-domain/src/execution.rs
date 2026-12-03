@@ -6,7 +6,7 @@ use crate::capability::CapabilityRequest;
 use crate::files::FileSet;
 use crate::identity::{InvalidIdentifier, Principal};
 use crate::limits::LimitRequest;
-use crate::module::ModuleDigest;
+use crate::program::Program;
 
 /// Identificador de una ejecución (correlaciona auditoría, trazas y respuesta).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -74,14 +74,15 @@ impl fmt::Display for CorrelationId {
     }
 }
 
-/// Lo que pide el agente: qué módulo, con qué entrada, capacidades y límites.
+/// Lo que pide el agente: qué programa (módulo o script), con qué entrada, capacidades y límites.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExecutionRequest {
     pub principal: Principal,
     /// Petición del sistema que llama, para correlacionar auditorías.
     pub correlation: Option<CorrelationId>,
-    pub module: ModuleDigest,
-    /// `argv` del invitado; por convención `args[0]` es el nombre del programa.
+    pub program: Program,
+    /// `argv` del invitado. Para un módulo, por convención `args[0]` es el nombre del programa;
+    /// para un script son solo los argumentos del usuario (el runtime antepone los suyos).
     pub args: Vec<String>,
     pub stdin: Vec<u8>,
     /// Archivos con los que arranca el espacio de trabajo (exige la capacidad `workspace`).
@@ -96,7 +97,7 @@ impl fmt::Debug for ExecutionRequest {
         f.debug_struct("ExecutionRequest")
             .field("principal", &self.principal)
             .field("correlation", &self.correlation)
-            .field("module", &self.module)
+            .field("program", &self.program)
             .field("args", &self.args.len())
             .field("stdin_bytes", &self.stdin.len())
             .field("files", &self.files)

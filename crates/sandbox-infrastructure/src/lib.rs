@@ -13,8 +13,8 @@ pub mod telemetry;
 pub mod wasm;
 
 pub use adapters::{
-    AdmissionSettings, FsModuleRepository, GatewaySettings, JsonlJournal, McpGatewayTools, Secret,
-    SemaphoreAdmission, ServiceClient, UuidIds, digest_of,
+    AdmissionSettings, FsModuleRepository, GatewaySettings, InstalledRuntimes, JsonlJournal, McpGatewayTools,
+    RuntimeDefinition, Secret, SemaphoreAdmission, ServiceClient, UuidIds, digest_of,
 };
 pub use config::{ConfigEnv, ConfigError, SandboxConfig, StaticPolicies, TOKEN_HASHES_ENV};
-pub use wasm::{EngineSettings, PoolingSettings, VolumeSettings, WasmtimeEngine};
+pub use wasm::{EngineSettings, PoolingSettings, RuntimeSettings, VolumeSettings, WasmtimeEngine};

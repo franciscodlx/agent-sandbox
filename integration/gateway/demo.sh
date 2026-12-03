@@ -76,3 +76,10 @@ say "Auditorías cruzadas de las herramientas: X-Request-Id <ejecución>.t<n> en
 api GET "/audit?limit=50" "$AUDITOR" |
   jq -r --arg id "$TOOLS_EXECUTION" '.events[] | select((.requestId // "") | startswith($id + ".t")) |
     "  gateway  → \(.action)  requestId=\(.requestId)  \(.resource)  outcome=\(.outcome)  actor=\(.actor.id)"' | sort
+
+say "Runtimes de lenguaje (ADR 0011): Carol pide un script de Python, sin subir binarios"
+call_tool "$CAROL" sandbox.run "$(jq -n --arg s 'import statistics, sys
+datos = [int(x) for x in sys.stdin.read().split()]
+print(f"python {sys.version.split()[0]} · media {statistics.mean(datos)} · mediana {statistics.median(datos)}")' \
+  '{script:{runtime:"python", source:$s}, stdin:"4 8 15 16 23 42", limits:{fuel:5000000000, memory_mib:128, wall_ms:5000}}')" |
+  jq -r '.structuredContent | if .error then "  [\(.error.code)] \(.error.message)" else "  \(.termination.message) · \(.usage.wall_ms) ms\n  │ \(.stdout.content | rtrimstr("\n"))" end'

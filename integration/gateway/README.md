@@ -47,6 +47,8 @@ duplica nada.
 | Carol pide `capabilities.tools: ["finance.approve_payment"]` | **sandbox** (política) | `policy_denied` |
 | Auditorías de herramientas | ambos | `tool_requested`/`tool_completed` en el sandbox; `requestId=<ejecución>.t<n>` con actor `svc-reporting-bot` en el gateway |
 
+| Carol ejecuta un script de Python (`script: {runtime, source}`) | sandbox (runtime permitido) | sin subir binarios: unos cientos de bytes por el gateway |
+
 > El upstream ve al cliente de servicio (`requestedBy: svc-reporting-bot`), no a Carol: el gateway
 > no tiene *token exchange* todavía. Por eso la política solo permite herramientas de lectura.
 > Ver las consecuencias del ADR 0009.

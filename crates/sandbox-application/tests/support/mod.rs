@@ -9,15 +9,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sandbox_application::ports::{
     AdmissionControl, AdmissionPermit, EngineError, ExecutionJournal, IdGenerator, Job, JournalEntry,
-    ModuleBytes, ModuleRejected, ModuleRepository, Overloaded, PolicyRepository, PortError, ToolGateway,
-    ToolGatewayError, ToolInvocation, ToolReply, WasmEngine,
+    ModuleBytes, ModuleRejected, ModuleRepository, Overloaded, PolicyRepository, PortError, ResolvedRuntime,
+    RuntimeCatalog, RuntimeInfo, ToolGateway, ToolGatewayError, ToolInvocation, ToolReply, WasmEngine,
 };
 use sandbox_application::tools::ToolResponse;
 use sandbox_application::{RunDependencies, RunInSandbox, UploadModule};
 use sandbox_domain::{
     Artifacts, CapabilityRequest, CapturedOutput, ExecutionId, ExecutionOutcome, ExecutionRequest, FileSet,
-    LimitPolicy, LimitRequest, ModuleDigest, Principal, ResourceLimits, ResourceUsage, SandboxPolicy,
-    Subject, TenantId, Termination,
+    GuestPath, LimitPolicy, LimitRequest, ModuleDigest, Principal, Program, ResourceLimits, ResourceUsage,
+    RuntimeName, SandboxPolicy, Subject, TenantId, Termination,
 };
 
 pub fn principal(tenant: &str) -> Principal {
@@ -50,7 +50,7 @@ pub fn request(principal: Principal, module: ModuleDigest) -> ExecutionRequest {
     ExecutionRequest {
         principal,
         correlation: None,
-        module,
+        program: Program::Module(module),
         args: vec!["main.wasm".into()],
         stdin: b"entrada".to_vec(),
         files: FileSet::new(),
@@ -258,6 +258,40 @@ impl AdmissionControl for CountingAdmission {
     }
 }
 
+/// Bytes del intérprete falso de `python` (distintos de [`WASM`] para distinguir digests).
+pub const PYTHON_WASM: &[u8] = b"\0asm\x01\0\0\0python";
+
+/// Catálogo con un único runtime instalado: `python`.
+pub struct FakeRuntimes;
+
+impl FakeRuntimes {
+    pub fn python() -> ResolvedRuntime {
+        ResolvedRuntime {
+            name: RuntimeName::parse("python").unwrap(),
+            version: "3.15.2".into(),
+            module: Arc::from(PYTHON_WASM),
+            digest: fake_digest(PYTHON_WASM),
+            argv: vec!["python".into(), "-I".into()],
+            source_path: GuestPath::parse("/runtime/src/main.py").unwrap(),
+        }
+    }
+}
+
+#[async_trait]
+impl RuntimeCatalog for FakeRuntimes {
+    async fn resolve(&self, name: &RuntimeName) -> Result<Option<ResolvedRuntime>, PortError> {
+        Ok((name.as_str() == "python").then(Self::python))
+    }
+
+    async fn installed(&self) -> Result<Vec<RuntimeInfo>, PortError> {
+        let python = Self::python();
+        Ok(vec![RuntimeInfo {
+            name: python.name,
+            version: python.version,
+        }])
+    }
+}
+
 #[derive(Default)]
 pub struct SequentialIds(AtomicUsize);
 
@@ -305,6 +339,7 @@ impl World {
             ids: Arc::new(SequentialIds::default()),
             tools: self.gateway.clone(),
             admission: self.admission.clone(),
+            runtimes: Arc::new(FakeRuntimes),
         })
     }
 

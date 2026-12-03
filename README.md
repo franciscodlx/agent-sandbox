@@ -22,6 +22,7 @@ agente ─▶ MCP Gateway ─▶ agent-sandbox ─▶ [ política → autorizaci
 | Bucle infinito | Combustible (determinista) + épocas (tiempo real) (ADR 0004). |
 | Agota la memoria | Limitador de memoria por ejecución. |
 | Inunda la salida | Búferes acotados con marca `truncated`. |
+| Necesita un compilador para ejecutar Python/JS | Runtimes del operador: el agente envía el código; intérprete verificado por SHA-256, de solo lectura bajo `/runtime` (ADR 0011). |
 | Acapara el host con ejecuciones simultáneas | Admisión con cupo por tenant y global, espera acotada y `overloaded` reintentable (ADR 0010). |
 | Un tenant usa módulos de otro | Almacén direccionado por contenido y particionado por tenant. |
 | Usa herramientas que no debe, o sin parar | Solo las que la política permite **y** el `run` pide; presupuesto `tool_calls` que cuenta cada intento; el gateway vuelve a autorizar (ADR 0009). |
@@ -30,10 +31,12 @@ agente ─▶ MCP Gateway ─▶ agent-sandbox ─▶ [ política → autorizaci
 ## Empezar
 
 ```bash
+scripts/fetch-runtimes.sh        # Python 3.15.2 y QuickJS, verificados contra runtimes/runtimes.lock
 docker compose up -d --build     # /mcp en 127.0.0.1:7780 · /metrics :7781 · Jaeger :7786 · Prometheus :7790
 scripts/build-guests.sh          # invitados de ejemplo (Rust → wasm32-wasip1)
 scripts/demo-mcp.sh              # describe_policy → upload_module → run, denegaciones, aislamiento entre tenants
 scripts/demo-ops.sh              # caché de módulos, overloaded, métricas, reglas/alertas y trazas
+scripts/demo-runtimes.sh         # Python y JavaScript sin subir binarios; intentos de escape; límites
 ```
 
 ### Detrás del MCP Gateway (como se usa de verdad)
@@ -51,7 +54,7 @@ Ver [integration/gateway/README.md](integration/gateway/README.md).
 |---|---|
 | `describe_policy` | Qué puede pedir tu tenant: límites por defecto y máximos, volúmenes, espacio de trabajo, env, reloj, azar, herramientas. |
 | `upload_module` | `{wasm_base64}` → `{module: "sha256:…"}`. Idempotente. |
-| `run` | `{module, args, stdin, files, capabilities, limits}` → `termination`, stdout/stderr, `artifacts`, consumo. Agotar un límite no es error. |
+| `run` | `{module \| script: {runtime, source}, args, stdin, files, capabilities, limits}` → `termination`, stdout/stderr, `artifacts`, consumo. Agotar un límite no es error. |
 
 Cada petición necesita `Authorization: Bearer <credencial de servicio>` (la del MCP Gateway) y la
 identidad en `_meta["io.mcp-gateway/identity"] = {tenantId, subject}`. Los fallos llegan como
@@ -86,8 +89,8 @@ Se construye por iteraciones; cada una deja `scripts/check.sh` en verde.
 | 5 | Integración con MCP Gateway: stack conjunto (sandbox no publicado), credencial en Vault, upstream + rol por API, doble autorización, auditorías cruzadas por `requestId`, ADR 0008 | ✅ |
 | 6 | Herramientas desde el invitado: ABI `agent_sandbox_tools`, `ToolSession` (concesión, presupuesto `tool_calls`, auditoría antes y después), cliente de servicio por tenant con `client_credentials`, `X-Request-Id` cruzado, ADR 0009 | ✅ |
 | 7 | Rendimiento y operación: caché de módulos compilados por digest (p50 24 ms → 0.2 ms), pool de instancias, admisión por tenant + global (`overloaded`), métricas Prometheus derivadas de la bitácora, trazas OTLP con `traceparent` hacia el gateway, alertas validadas con promtool, ADR 0010 | ✅ |
-| 8 | Runtimes de lenguaje: JavaScript/Python compilados a Wasm para código generado por agentes | ⏳ |
-| 9 | Endurecimiento: contenedor sin privilegios, seccomp, fuzzing de la política, CI | |
+| 8 | Runtimes de lenguaje: Python 3.15 y QuickJS (WASI) instalados por el operador con SHA-256 fijado; `run` con `script`; `/runtime` reservada y de solo lectura; intérpretes fijados en caché; ADR 0011 | ✅ |
+| 9 | Endurecimiento: contenedor sin privilegios, seccomp, fuzzing de la política, CI | ⏳ |
 
 ## Desarrollo
 

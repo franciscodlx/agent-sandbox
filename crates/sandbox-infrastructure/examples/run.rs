@@ -25,7 +25,7 @@ use sandbox_application::ports::{Job, WasmEngine};
 use sandbox_application::tools::ToolSession;
 use sandbox_domain::{
     ABSOLUTE_MAX, Access, CapabilityRequest, EnvName, EnvValue, ExecutionId, ExecutionRequest, FileSet,
-    GuestPath, LimitKind, LimitPolicy, LimitRequest, ModuleDigest, Mount, Principal, RelativePath,
+    GuestPath, LimitKind, LimitPolicy, LimitRequest, ModuleDigest, Mount, Principal, Program, RelativePath,
     ResourceLimits, SandboxPolicy, Subject, TenantId, Termination, VolumeName,
 };
 use sandbox_infrastructure::{EngineSettings, VolumeSettings, WasmtimeEngine};
@@ -55,7 +55,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Cli, String> {
             },
             // Se reemplaza por el digest real al leer el módulo (el motor lo verifica).
             correlation: None,
-            module: ModuleDigest::parse(&"0".repeat(64)).map_err(text)?,
+            program: Program::Module(ModuleDigest::parse(&"0".repeat(64)).map_err(text)?),
             args: vec![path.rsplit('/').next().unwrap_or(&path).to_owned()],
             stdin: Vec::new(),
             files: FileSet::new(),
@@ -221,6 +221,7 @@ async fn run(cli: Cli) -> Result<Termination, String> {
         stdin: request.stdin,
         files: request.files,
         authorization,
+        script: None,
         tools,
     };
     let outcome = engine.execute(job).await.map_err(text)?;

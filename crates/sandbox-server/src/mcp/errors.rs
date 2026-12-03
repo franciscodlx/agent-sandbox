@@ -68,6 +68,7 @@ impl From<RunError> for ToolFailure {
                 )
             },
             RunError::ModuleNotFound(_) => Self::new("module_not_found", error.to_string()),
+            RunError::RuntimeUnavailable(_) => Self::new("runtime_unavailable", error.to_string()),
             RunError::Overloaded(reason) => Self {
                 details: vec![reason.to_string()],
                 ..Self::new(

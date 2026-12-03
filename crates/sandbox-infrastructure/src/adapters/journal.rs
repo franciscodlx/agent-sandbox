@@ -10,9 +10,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use sandbox_application::ports::{EngineError, ExecutionJournal, JournalEntry, PortError};
 use sandbox_domain::{
-    Authorization, CorrelationId, EnvName, ExecutionOutcome, GuestPath, LimitKind, Principal, Termination,
-    ToolName,
+    Authorization, CorrelationId, EnvName, ExecutionOutcome, GuestPath, LimitKind, Principal, Program,
+    Termination, ToolName,
 };
+
+use super::modules::digest_of;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
@@ -93,26 +95,28 @@ pub(crate) fn to_json(entry: &JournalEntry) -> Value {
         }),
         JournalEntry::Denied {
             principal,
-            digest,
+            program,
             violations,
             ..
         } => json!({
             "event": "denied",
             "who": who(principal),
-            "module": digest.to_string(),
+            "program": program_json(program),
             "violations": violations.iter().map(ToString::to_string).collect::<Vec<_>>(),
         }),
         JournalEntry::Started {
             id,
             principal,
-            digest,
+            program,
+            module,
             authorization,
             ..
         } => json!({
             "event": "started",
             "execution_id": id.as_str(),
             "who": who(principal),
-            "module": digest.to_string(),
+            "program": program_json(program),
+            "module": module.to_string(),
             "authorization": authorization_json(authorization),
         }),
         JournalEntry::Finished {
@@ -143,13 +147,13 @@ fn operational_json(entry: &JournalEntry) -> Value {
     match entry {
         JournalEntry::Throttled {
             principal,
-            digest,
+            program,
             reason,
             ..
         } => json!({
             "event": "throttled",
             "who": who(principal),
-            "module": digest.to_string(),
+            "program": program_json(program),
             "scope": reason.as_str(),
             "reason": reason.to_string(),
         }),
@@ -190,6 +194,20 @@ fn operational_json(entry: &JournalEntry) -> Value {
             "detail": detail,
         }),
         _ => Value::Null,
+    }
+}
+
+/// Qué se pidió ejecutar. De un script solo se registran el runtime, el tamaño y el SHA-256 del
+/// código: identifica qué corrió sin guardar su contenido.
+fn program_json(program: &Program) -> Value {
+    match program {
+        Program::Module(digest) => json!({ "kind": "module", "module": digest.to_string() }),
+        Program::Script(script) => json!({
+            "kind": "script",
+            "runtime": script.runtime.as_str(),
+            "source_bytes": script.source.len(),
+            "source_sha256": digest_of(script.source.as_bytes()).to_string(),
+        }),
     }
 }
 
@@ -274,12 +292,16 @@ mod tests {
             disk_bytes: 1,
             tool_calls: 8,
         };
-        let policy =
-            SandboxPolicy::deny_all(LimitPolicy::new(limits, limits).unwrap()).allow_env(token.clone());
+        let policy = SandboxPolicy::deny_all(LimitPolicy::new(limits, limits).unwrap())
+            .allow_env(token.clone())
+            .allow_runtime(sandbox_domain::RuntimeName::parse("python").unwrap());
         let request = ExecutionRequest {
             principal: principal(),
             correlation: None,
-            module: ModuleDigest::parse(&"a".repeat(64)).unwrap(),
+            program: Program::Script(sandbox_domain::Script {
+                runtime: sandbox_domain::RuntimeName::parse("python").unwrap(),
+                source: sandbox_domain::SourceCode::new(b"token = 'sk-en-el-script'".to_vec()),
+            }),
             args: vec!["--password=hunter2".into()],
             stdin: b"secreto".to_vec(),
             files: FileSet::new(),
@@ -297,7 +319,8 @@ mod tests {
             correlation: Some(CorrelationId::parse("gw-req-1").unwrap()),
             id: sandbox_domain::ExecutionId::parse("e1").unwrap(),
             principal: principal(),
-            digest: request.module.clone(),
+            program: request.program.clone(),
+            module: ModuleDigest::parse(&"a".repeat(64)).unwrap(),
             authorization: policy.authorize(&request).unwrap(),
         };
 
@@ -308,7 +331,7 @@ mod tests {
 
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.contains("\"API_TOKEN\""), "el nombre sí se audita");
-        for secret in ["sk-super-secreto", "hunter2", "secreto\""] {
+        for secret in ["sk-super-secreto", "hunter2", "secreto\"", "sk-en-el-script"] {
             assert!(
                 !written.contains(secret),
                 "{secret} se filtró a la bitácora: {written}"
@@ -318,5 +341,7 @@ mod tests {
         assert_eq!(event["event"], "started");
         assert_eq!(event["who"]["tenant"], "acme");
         assert_eq!(event["correlation_id"], "gw-req-1");
+        assert_eq!(event["program"]["runtime"], "python");
+        assert_eq!(event["program"]["source_bytes"], 25);
     }
 }

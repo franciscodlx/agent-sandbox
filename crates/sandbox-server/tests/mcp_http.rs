@@ -17,6 +17,22 @@ use tower::ServiceExt as _;
 
 const TOKEN: &str = "sbx_test_token";
 
+/// Intérprete de juguete: imprime su script (`/runtime/src/main.toy`, primer preopen).
+const TOY: &str = r#"(module
+  (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 100) "main.toy")
+  (func (export "_start")
+    (drop (call $path_open (i32.const 3) (i32.const 1) (i32.const 100) (i32.const 8) (i32.const 0)
+      (i64.const 2) (i64.const 2) (i32.const 0) (i32.const 512)))
+    (i32.store (i32.const 0) (i32.const 1024))
+    (i32.store (i32.const 4) (i32.const 1024))
+    (drop (call $fd_read (i32.load (i32.const 512)) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (i32.store (i32.const 4) (i32.load (i32.const 8)))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))"#;
+
 struct Server {
     app: Router,
     data: TempDir,
@@ -25,6 +41,10 @@ struct Server {
 impl Server {
     async fn start() -> Self {
         let data = tempfile::tempdir().unwrap();
+        let toy = wat::parse_str(TOY).unwrap();
+        std::fs::write(data.path().join("toy.wasm"), &toy).unwrap();
+        let toy_sha = sandbox_infrastructure::digest_of(&toy).to_string();
+        let toy_sha = toy_sha.trim_start_matches("sha256:");
         let text = format!(
             r#"
 [server]
@@ -32,11 +52,18 @@ service_token_sha256 = ["{hash}"]
 [storage]
 data_dir = "data"
 journal_fsync = false
+[[runtimes]]
+name = "toy"
+version = "0.1"
+module = "toy.wasm"
+sha256 = "{toy_sha}"
+argv = ["toy"]
+source = "/runtime/src/main.toy"
 [[tenants]]
 id = "acme"
 limits.defaults = {{ memory_mib = 16, fuel = 10000000, wall_ms = 2000, output_kib = 64, disk_mib = 1 }}
 limits.ceiling  = {{ memory_mib = 32, fuel = 10000000, wall_ms = 2000, output_kib = 64, disk_mib = 1 }}
-capabilities = {{ workspace = true }}
+capabilities = {{ workspace = true, runtimes = ["toy"] }}
 [[tenants]]
 id = "globex"
 limits.defaults = {{ memory_mib = 16, fuel = 10000000, wall_ms = 2000, output_kib = 64, disk_mib = 1 }}
@@ -262,4 +289,42 @@ async fn every_call_is_audited_without_content() {
         );
     }
     assert!(!journal.contains("dato-confidencial"));
+}
+
+#[tokio::test]
+async fn a_script_runs_without_uploading_anything() {
+    let server = Server::start().await;
+
+    let policy = server.call("acme", "describe_policy", json!({})).await;
+    assert_eq!(
+        policy["structuredContent"]["runtimes"],
+        json!([{ "name": "toy", "version": "0.1" }])
+    );
+
+    let result = server
+        .call(
+            "acme",
+            "run",
+            json!({ "script": { "runtime": "toy", "source": "print('hola')\n" } }),
+        )
+        .await;
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(
+        result["structuredContent"]["stdout"]["content"],
+        "print('hola')\n"
+    );
+
+    let denied = server
+        .call(
+            "globex",
+            "run",
+            json!({ "script": { "runtime": "toy", "source": "x" } }),
+        )
+        .await;
+    assert_eq!(denied["structuredContent"]["error"]["code"], "policy_denied");
+
+    let both = server
+        .call("acme", "run", json!({ "module": format!("sha256:{}", "a".repeat(64)), "script": { "runtime": "toy", "source": "x" } }))
+        .await;
+    assert_eq!(both["structuredContent"]["error"]["code"], "invalid_input");
 }

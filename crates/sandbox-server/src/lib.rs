@@ -9,12 +9,13 @@ use axum::Router;
 use axum::routing::get;
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
+use sandbox_application::ports::WasmEngine as _;
 use sandbox_application::ports::{ToolGateway, ToolGatewayError, ToolInvocation, ToolReply};
 use sandbox_application::{DescribePolicy, RunDependencies, RunInSandbox, UploadModule};
 use sandbox_infrastructure::telemetry::{MeteredJournal, PrometheusHandle};
 use sandbox_infrastructure::{
-    FsModuleRepository, JsonlJournal, McpGatewayTools, SandboxConfig, SemaphoreAdmission, UuidIds,
-    WasmtimeEngine,
+    FsModuleRepository, InstalledRuntimes, JsonlJournal, McpGatewayTools, SandboxConfig, SemaphoreAdmission,
+    UuidIds, WasmtimeEngine,
 };
 
 use crate::auth::{ServiceTokens, require_service_token};
@@ -31,6 +32,8 @@ pub enum BootstrapError {
     Journal(#[from] std::io::Error),
     #[error("gateway: {0}")]
     Gateway(String),
+    #[error("runtimes: {0}")]
+    Runtimes(String),
 }
 
 /// Sin `[gateway]` ningún tenant tiene herramientas (la configuración lo garantiza): si aun
@@ -65,6 +68,9 @@ pub async fn services(config: &SandboxConfig) -> Result<Services, BootstrapError
     let journal = Arc::new(MeteredJournal::new(
         JsonlJournal::open(&config.journal_path, config.journal_fsync).await?,
     ));
+    let runtimes =
+        Arc::new(InstalledRuntimes::load(&config.runtimes).map_err(|e| BootstrapError::Runtimes(e.0))?);
+    preload_interpreters(&engine, &runtimes);
     let tools: Arc<dyn ToolGateway> = match &config.gateway {
         Some(settings) => Arc::new(
             McpGatewayTools::new(settings.clone()).map_err(|e| BootstrapError::Gateway(e.to_string()))?,
@@ -87,9 +93,35 @@ pub async fn services(config: &SandboxConfig) -> Result<Services, BootstrapError
             ids: Arc::new(UuidIds),
             tools,
             admission: Arc::new(SemaphoreAdmission::new(config.admission.clone())),
+            runtimes: runtimes.clone(),
         }),
-        describe: DescribePolicy::new(policies),
+        describe: DescribePolicy::new(policies, runtimes),
     })
+}
+
+/// Compila y fija los intérpretes en segundo plano: el servidor atiende de inmediato y, si llega
+/// un script antes, el motor compila por su cuenta (mismo resultado, solo más lento esa vez).
+fn preload_interpreters(engine: &Arc<WasmtimeEngine>, runtimes: &InstalledRuntimes) {
+    for runtime in runtimes.modules() {
+        let engine = engine.clone();
+        let (name, version, module) = (
+            runtime.name.clone(),
+            runtime.version.clone(),
+            runtime.module.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            match engine.preload(&module) {
+                Ok(()) => {
+                    let ms = started.elapsed().as_millis();
+                    tracing::info!(runtime = %name, %version, ms, "intérprete compilado y fijado");
+                }
+                Err(error) => {
+                    tracing::error!(runtime = %name, %error, "el intérprete no es un módulo válido para el sandbox");
+                }
+            }
+        });
+    }
 }
 
 /// Ajustes HTTP derivados de la configuración: el cuerpo admite el módulo más grande en base64.

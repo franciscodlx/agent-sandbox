@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use sandbox_application::ports::{Job, WasmEngine};
 use sandbox_application::tools::ToolSession;
 use sandbox_domain::{
-    CapabilityRequest, ExecutionId, ExecutionRequest, FileSet, LimitPolicy, LimitRequest, Principal,
+    CapabilityRequest, ExecutionId, ExecutionRequest, FileSet, LimitPolicy, LimitRequest, Principal, Program,
     ResourceLimits, SandboxPolicy, Subject, TenantId,
 };
 use sandbox_infrastructure::{EngineSettings, PoolingSettings, WasmtimeEngine, digest_of};
@@ -78,7 +78,7 @@ fn job(options: &Options, n: usize) -> Result<Job, String> {
     let request = ExecutionRequest {
         principal: principal.clone(),
         correlation: None,
-        module: digest.clone(),
+        program: Program::Module(digest.clone()),
         args: options.args.clone(),
         stdin: Vec::new(),
         files: FileSet::new(),
@@ -96,6 +96,7 @@ fn job(options: &Options, n: usize) -> Result<Job, String> {
         stdin: Vec::new(),
         files: FileSet::new(),
         authorization: policy.authorize(&request).map_err(|v| format!("{v:?}"))?,
+        script: None,
     })
 }
 

@@ -9,10 +9,11 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use sandbox_application::PolicyView;
 use sandbox_domain::{
     Access, CapabilityRequest, CapturedOutput, EnvName, EnvValue, ExecutionOutcome, ExecutionRequest,
-    FileSet, GuestPath, LimitKind, LimitRequest, ModuleDigest, Mount, Principal, RelativePath,
-    ResourceLimits, SandboxPolicy, Termination, ToolName, VolumeName,
+    FileSet, GuestPath, LimitKind, LimitRequest, ModuleDigest, Mount, Principal, Program, RelativePath,
+    ResourceLimits, RuntimeName, SandboxPolicy, Script, SourceCode, Termination, ToolName, VolumeName,
 };
 use schemars::JsonSchema;
 
@@ -41,9 +42,14 @@ pub struct UploadInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunInput {
-    /// Digest devuelto por `upload_module` (`sha256:…`).
-    pub module: String,
-    /// Argumentos del programa (sin el nombre: el sandbox antepone `module.wasm`).
+    /// Digest devuelto por `upload_module` (`sha256:…`). Exactamente uno de `module` o `script`.
+    #[serde(default)]
+    pub module: Option<String>,
+    /// Código fuente para un runtime de lenguaje (ver `runtimes` en `describe_policy`).
+    #[serde(default)]
+    pub script: Option<ScriptInput>,
+    /// Argumentos del programa (sin el nombre: el sandbox antepone `module.wasm` o el intérprete
+    /// y la ruta del script).
     #[serde(default)]
     pub args: Vec<String>,
     /// Entrada estándar.
@@ -59,6 +65,15 @@ pub struct RunInput {
     /// Límites pedidos; lo omitido toma el valor por defecto de la política.
     #[serde(default)]
     pub limits: LimitsInput,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptInput {
+    /// Runtime instalado (p. ej. `python`, `javascript`).
+    pub runtime: String,
+    /// Código fuente completo (UTF-8). Lee y escribe archivos en el espacio de trabajo pedido.
+    pub source: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -138,7 +153,7 @@ impl RunInput {
             }
         };
 
-        let module = ModuleDigest::parse(&self.module).map_err(|e| e.to_string());
+        let program = program(self.module, self.script);
         let stdin = match self.stdin {
             None => Ok(Vec::new()),
             Some(text) => decode(text, self.stdin_encoding).map_err(|e| format!("stdin: {e}")),
@@ -206,27 +221,52 @@ impl RunInput {
         }
 
         let limits = self.limits.into();
-        let mut args = vec![PROGRAM_NAME.to_owned()];
-        args.extend(self.args);
-
-        let (module, stdin) = match (module, stdin) {
-            (Ok(module), Ok(stdin)) if errors.is_empty() => (module, stdin),
-            (module, stdin) => {
-                errors.extend(module.err());
+        let (program, stdin) = match (program, stdin) {
+            (Ok(program), Ok(stdin)) if errors.is_empty() => (program, stdin),
+            (program, stdin) => {
+                errors.extend(program.err());
                 errors.extend(stdin.err());
                 return Err(errors);
             }
         };
+        // Un módulo recibe `module.wasm` como argv[0]; un script, el intérprete (lo pone el runtime).
+        let args = match program {
+            Program::Module(_) => std::iter::once(PROGRAM_NAME.to_owned())
+                .chain(self.args)
+                .collect(),
+            Program::Script(_) => self.args,
+        };
         Ok(ExecutionRequest {
             principal: caller.principal,
             correlation: caller.correlation,
-            module,
+            program,
             args,
             stdin,
             files,
             capabilities,
             limits,
         })
+    }
+}
+
+/// Exactamente uno de `module` (digest de `upload_module`) o `script`.
+fn program(module: Option<String>, script: Option<ScriptInput>) -> Result<Program, String> {
+    match (module, script) {
+        (Some(module), None) => ModuleDigest::parse(&module)
+            .map(Program::Module)
+            .map_err(|e| e.to_string()),
+        (None, Some(script)) => RuntimeName::parse(&script.runtime)
+            .map(|runtime| {
+                Program::Script(Script {
+                    runtime,
+                    source: SourceCode::new(script.source.into_bytes()),
+                })
+            })
+            .map_err(|e| e.to_string()),
+        (Some(_), Some(_)) => Err("pide `module` o `script`, no ambos".to_owned()),
+        (None, None) => {
+            Err("falta `module` (digest de upload_module) o `script` {runtime, source}".to_owned())
+        }
     }
 }
 
@@ -452,7 +492,15 @@ pub struct PolicyOutput {
     pub random: bool,
     /// Herramientas del gateway que se pueden pedir en `capabilities.tools`.
     pub tools: Vec<String>,
+    /// Runtimes de lenguaje para `run` con `script` (permitidos e instalados).
+    pub runtimes: Vec<RuntimeOutput>,
     pub input: InputLimitsOutput,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RuntimeOutput {
+    pub name: String,
+    pub version: String,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -463,10 +511,12 @@ pub struct InputLimitsOutput {
     pub max_stdin_bytes: usize,
     pub max_files: usize,
     pub max_files_bytes: usize,
+    pub max_source_bytes: usize,
 }
 
 impl PolicyOutput {
-    pub fn new(principal: &Principal, policy: &SandboxPolicy) -> Self {
+    pub fn new(principal: &Principal, view: &PolicyView) -> Self {
+        let policy: &SandboxPolicy = &view.policy;
         let input = policy.input_limits();
         PolicyOutput {
             tenant: principal.tenant.to_string(),
@@ -489,12 +539,21 @@ impl PolicyOutput {
             wall_clock: policy.wall_clock_allowed(),
             random: policy.random_allowed(),
             tools: policy.tools_allowed().iter().map(ToString::to_string).collect(),
+            runtimes: view
+                .runtimes
+                .iter()
+                .map(|runtime| RuntimeOutput {
+                    name: runtime.name.to_string(),
+                    version: runtime.version.clone(),
+                })
+                .collect(),
             input: InputLimitsOutput {
                 max_args: input.max_args,
                 max_arg_bytes: input.max_arg_bytes,
                 max_stdin_bytes: input.max_stdin_bytes,
                 max_files: input.max_files,
                 max_files_bytes: input.max_files_bytes,
+                max_source_bytes: input.max_source_bytes,
             },
         }
     }

@@ -1,3 +1,6 @@
+//! Ejecutar en el sandbox: política, módulo o runtime, admisión y auditoría.
+#![allow(clippy::unwrap_used)]
+
 mod support;
 
 use std::sync::Arc;
@@ -6,8 +9,8 @@ use sandbox_application::RunError;
 use sandbox_application::ports::{EngineError, JournalEntry};
 use sandbox_domain::{LimitKind, PolicyViolation, SandboxPolicy, Termination};
 use support::{
-    CountingAdmission, MemoryPolicies, RecordingJournal, ScriptedEngine, WASM, World, limit_policy,
-    ok_outcome, principal, request,
+    CountingAdmission, FakeRuntimes, MemoryPolicies, PYTHON_WASM, RecordingJournal, ScriptedEngine, WASM,
+    World, limit_policy, ok_outcome, principal, request,
 };
 
 fn world_with(engine: ScriptedEngine, journal: RecordingJournal) -> World {
@@ -266,4 +269,70 @@ async fn invalid_requests_never_take_a_slot_and_slots_are_released() {
         0,
         "liberado"
     );
+}
+
+fn script(source: &str) -> sandbox_domain::Program {
+    sandbox_domain::Program::Script(sandbox_domain::Script {
+        runtime: sandbox_domain::RuntimeName::parse("python").unwrap(),
+        source: sandbox_domain::SourceCode::new(source.as_bytes().to_vec()),
+    })
+}
+
+fn python_world() -> World {
+    World::new(
+        MemoryPolicies::default().with(
+            "acme",
+            SandboxPolicy::deny_all(limit_policy())
+                .allow_runtime(sandbox_domain::RuntimeName::parse("python").unwrap())
+                .allow_runtime(sandbox_domain::RuntimeName::parse("ruby").unwrap()),
+        ),
+        ScriptedEngine::returning(Ok(ok_outcome("2"))),
+        RecordingJournal::default(),
+    )
+}
+
+#[tokio::test]
+async fn a_script_runs_in_its_runtimes_interpreter_with_the_source_in_place() {
+    let world = python_world();
+    let mut req = request(principal("acme"), FakeRuntimes::python().digest);
+    req.program = script("print(1 + 1)");
+    req.args = vec!["--verbose".into()];
+
+    let report = world.runner().run(req).await.unwrap();
+    assert_eq!(report.outcome.stdout.lossy(), "2");
+
+    let jobs = world.engine.jobs.lock().unwrap();
+    let job = &jobs[0];
+    assert_eq!(
+        &*job.module, PYTHON_WASM,
+        "corre el intérprete, no un módulo del tenant"
+    );
+    assert_eq!(job.args, ["python", "-I", "/runtime/src/main.py", "--verbose"]);
+    let placed = job.script.as_ref().unwrap();
+    assert_eq!(placed.source_path.as_str(), "/runtime/src/main.py");
+    assert_eq!(placed.source.as_bytes(), b"print(1 + 1)");
+
+    let entries = world.journal.entries.lock().unwrap();
+    assert!(entries.iter().any(|entry| matches!(
+        entry,
+        JournalEntry::Started { program: sandbox_domain::Program::Script(_), module, .. }
+            if *module == FakeRuntimes::python().digest
+    )));
+}
+
+#[tokio::test]
+async fn an_allowed_but_uninstalled_runtime_is_reported_not_run() {
+    let world = python_world();
+    let mut req = request(principal("acme"), FakeRuntimes::python().digest);
+    req.program = sandbox_domain::Program::Script(sandbox_domain::Script {
+        runtime: sandbox_domain::RuntimeName::parse("ruby").unwrap(),
+        source: sandbox_domain::SourceCode::new(b"puts 1".to_vec()),
+    });
+
+    let error = world.runner().run(req).await.unwrap_err();
+    assert_eq!(
+        error,
+        RunError::RuntimeUnavailable(sandbox_domain::RuntimeName::parse("ruby").unwrap())
+    );
+    assert!(world.engine.jobs.lock().unwrap().is_empty());
 }

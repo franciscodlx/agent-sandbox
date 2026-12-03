@@ -6,3 +6,6 @@
 /examples/guests/target
 /.demo
 /.data
+# Runtimes descargados (scripts/fetch-runtimes.sh); solo se versiona el lock.
+/runtimes/*
+!/runtimes/runtimes.lock
