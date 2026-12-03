@@ -10,3 +10,6 @@ runtimes/*
 !runtimes/runtimes.lock
 .data
 .demo
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts

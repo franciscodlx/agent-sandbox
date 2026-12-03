@@ -1,0 +1,281 @@
+{
+  "comment": "Perfil seccomp del agent-sandbox (ADR 0012). Lista blanca medida con strace sobre las demos más lo que WASI y los clientes de red necesitan; lo demás falla con EPERM. Sin ABIs de 32 bits. Regenerar: ver docs/adr/0012.",
+  "defaultAction": "SCMP_ACT_ERRNO",
+  "defaultErrnoRet": 1,
+  "archMap": [
+    {
+      "architecture": "SCMP_ARCH_X86_64",
+      "subArchitectures": []
+    },
+    {
+      "architecture": "SCMP_ARCH_AARCH64",
+      "subArchitectures": []
+    }
+  ],
+  "syscalls": [
+    {
+      "names": [
+        "capget",
+        "capset",
+        "chdir",
+        "fchdir",
+        "fstatfs",
+        "getpgid",
+        "getppid",
+        "setgid",
+        "setgroups",
+        "setresgid",
+        "setresuid",
+        "setsid",
+        "setuid",
+        "statfs"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "runc init entre el filtro y execve: comprueba /proc, cambia de usuario, fija capacidades y entra al directorio de trabajo"
+    },
+    {
+      "names": [
+        "arch_prctl",
+        "brk",
+        "close_range",
+        "execve",
+        "exit",
+        "exit_group",
+        "getcwd",
+        "getegid",
+        "geteuid",
+        "getgid",
+        "getpid",
+        "getrandom",
+        "gettid",
+        "getuid",
+        "prlimit64",
+        "restart_syscall",
+        "rseq",
+        "set_robust_list",
+        "set_tid_address",
+        "sysinfo",
+        "uname"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Arranque del proceso (runc hace execve tras instalar el filtro) y glibc"
+    },
+    {
+      "names": [
+        "ftruncate",
+        "madvise",
+        "membarrier",
+        "memfd_create",
+        "mmap",
+        "mprotect",
+        "mremap",
+        "munmap"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Memoria: Wasmtime reserva, protege y libera regiones; memfd para las imágenes del pool"
+    },
+    {
+      "names": [
+        "clock_gettime",
+        "clock_nanosleep",
+        "futex",
+        "gettimeofday",
+        "nanosleep",
+        "prctl",
+        "sched_getaffinity",
+        "sched_yield",
+        "sigaltstack"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Hilos de Tokio y del compilador (clone sin namespaces: ver la regla con argumentos)"
+    },
+    {
+      "names": [
+        "rt_sigaction",
+        "rt_sigprocmask",
+        "rt_sigreturn",
+        "tgkill"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Señales: traps de Wasm (SIGSEGV/SIGILL), SIGTERM para el cierre ordenado"
+    },
+    {
+      "names": [
+        "close",
+        "dup",
+        "dup3",
+        "epoll_create1",
+        "epoll_ctl",
+        "epoll_pwait",
+        "epoll_pwait2",
+        "epoll_wait",
+        "eventfd2",
+        "fcntl",
+        "lseek",
+        "pipe2",
+        "poll",
+        "ppoll",
+        "pread64",
+        "preadv",
+        "pwrite64",
+        "pwritev",
+        "read",
+        "readv",
+        "write",
+        "writev"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "E/S asíncrona y descriptores"
+    },
+    {
+      "names": [
+        "access",
+        "faccessat",
+        "faccessat2",
+        "fadvise64",
+        "fallocate",
+        "fdatasync",
+        "fstat",
+        "fsync",
+        "getdents64",
+        "linkat",
+        "lstat",
+        "mkdir",
+        "mkdirat",
+        "newfstatat",
+        "open",
+        "openat",
+        "openat2",
+        "readlink",
+        "readlinkat",
+        "rename",
+        "renameat",
+        "renameat2",
+        "rmdir",
+        "stat",
+        "statx",
+        "symlinkat",
+        "unlink",
+        "unlinkat",
+        "utimensat"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Archivos: configuración, almacén de módulos, bitácora y lo que WASI traduce (cap-std usa *at y openat2)"
+    },
+    {
+      "names": [
+        "accept4",
+        "bind",
+        "connect",
+        "getpeername",
+        "getsockname",
+        "getsockopt",
+        "listen",
+        "recvfrom",
+        "recvmmsg",
+        "recvmsg",
+        "sendmmsg",
+        "sendmsg",
+        "sendto",
+        "setsockopt",
+        "shutdown",
+        "socketpair"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "comment": "Red: servidor /mcp y /metrics; cliente del gateway y del exportador OTLP (DNS de glibc incluido)"
+    },
+    {
+      "names": [
+        "clone"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 2114060288,
+          "valueTwo": 0,
+          "op": "SCMP_CMP_MASKED_EQ"
+        }
+      ],
+      "comment": "Hilos sí; namespaces nuevos no (CLONE_NEW*)"
+    },
+    {
+      "names": [
+        "clone3"
+      ],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 38,
+      "comment": "Sus flags van en memoria y no se pueden filtrar: ENOSYS hace que glibc use clone"
+    },
+    {
+      "names": [
+        "socket"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 1,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "socket solo AF_UNIX"
+    },
+    {
+      "names": [
+        "socket"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 2,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "socket solo AF_INET"
+    },
+    {
+      "names": [
+        "socket"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 10,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "socket solo AF_INET6"
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21537,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "ioctl solo FIONBIO: std lo usa para sockets no bloqueantes (healthcheck); nada de TTY ni dispositivos"
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 1,
+          "value": 21585,
+          "op": "SCMP_CMP_EQ"
+        }
+      ],
+      "comment": "ioctl solo FIOCLEX: std lo usa para sockets no bloqueantes (healthcheck); nada de TTY ni dispositivos"
+    }
+  ]
+}

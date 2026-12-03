@@ -59,4 +59,4 @@ duplica nada.
 - Hash para el sandbox y secreto del cliente de servicio: `.data/integration/compose.env` (chmod 600, ignorado).
   El secreto es el del cliente demo del seed del gateway; `up.sh` lo lee de `src/main/demo-seed.ts`
   (o de `SANDBOX_GATEWAY_SECRET_TNT_ACME` si lo defines).
-- Bitácora del sandbox: `docker compose -f integration/gateway/docker-compose.yml --env-file .data/integration/compose.env exec agent-sandbox cat /var/lib/agent-sandbox/journal.jsonl`.
+- Bitácora del sandbox (la imagen no tiene shell, ADR 0012: se copia fuera): `docker compose -f integration/gateway/docker-compose.yml --env-file .data/integration/compose.env cp agent-sandbox:/var/lib/agent-sandbox/journal.jsonl - | tar -xO`.

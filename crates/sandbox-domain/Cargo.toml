@@ -10,5 +10,12 @@ publish.workspace = true
 [dependencies]
 thiserror.workspace = true
 
+[features]
+# Invariantes de la política y generador de escenarios para proptest y cargo-fuzz (ADR 0012).
+invariants = []
+
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

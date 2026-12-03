@@ -1,0 +1,32 @@
+# Fuzzing de la política con cargo-fuzz/libFuzzer (ADR 0012). Fuera del workspace: exige nightly.
+# Uso: scripts/fuzz.sh [authorize|paths|all] [segundos]
+[package]
+name = "sandbox-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sandbox-domain = { path = "../crates/sandbox-domain", features = ["invariants"] }
+
+# Workspace propio: el del proyecto no incluye este crate.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "authorize"
+path = "fuzz_targets/authorize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "paths"
+path = "fuzz_targets/paths.rs"
+test = false
+doc = false
+bench = false

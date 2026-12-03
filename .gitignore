@@ -9,3 +9,8 @@
 # Runtimes descargados (scripts/fetch-runtimes.sh); solo se versiona el lock.
 /runtimes/*
 !/runtimes/runtimes.lock
+# Fuzzing (scripts/fuzz.sh): compilación, corpus generado y fallos encontrados.
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage

@@ -31,6 +31,8 @@ opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio", "trace"] }
 tracing-opentelemetry = "0.34.0"
 # Cliente HTTP hacia el MCP Gateway (ADR 0009): TLS con rustls, formulario para OAuth.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "form", "http2"] }
+# Pruebas de propiedades de la política (ADR 0012).
+proptest = { version = "1", default-features = false, features = ["std"] }
 rand = { version = "0.10.1", default-features = false, features = ["std_rng"] }
 rmcp = { version = "3.12.1", default-features = false }
 schemars = "1.2.3"

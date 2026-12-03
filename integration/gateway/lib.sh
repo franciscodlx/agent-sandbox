@@ -13,6 +13,8 @@ COMPOSE=(docker compose -f "$ROOT/integration/gateway/docker-compose.yml" --env-
 VAULT_PATH=mcp-gateway/tnt_acme/sandbox
 VAULT_REF="vault:secret/$VAULT_PATH#authorization"
 
+# Bitácora del sandbox. La imagen no tiene shell (ADR 0012): se copia fuera, no se ejecuta nada dentro.
+sandbox_journal() { "${COMPOSE[@]}" cp agent-sandbox:/var/lib/agent-sandbox/journal.jsonl - 2>/dev/null | tar -xO; }
 say() { printf '\n\033[1m━━━ %s\033[0m\n' "$*"; }
 die() { printf '✗ %s\n' "$*" >&2; exit 1; }
 

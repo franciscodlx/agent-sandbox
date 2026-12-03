@@ -46,14 +46,14 @@ say "Auditorías cruzadas: requestId del gateway = correlation_id del sandbox"
 AUDITOR=$(user_token alice@acme.test "audit:read")
 GW=$(api GET "/audit?resource=sandbox.run&limit=10" "$AUDITOR" |
   jq -c '[.events[] | {requestId, outcome, actor: .actor.id, reason}]')
-SBX=$("${COMPOSE[@]}" exec -T agent-sandbox sh -c 'cat /var/lib/agent-sandbox/journal.jsonl' |
+SBX=$(sandbox_journal |
   jq -sc --arg id "$EXECUTION" '[.[] | select(.event=="finished" and .execution_id==$id)][0]')
 CORRELATION=$(jq -r '.correlation_id' <<<"$SBX")
 echo "  sandbox  → finished  execution=$EXECUTION  correlation_id=$CORRELATION  $(jq -c '.result.termination' <<<"$SBX")"
 jq -r --arg c "$CORRELATION" '.[] | select(.requestId==$c) | "  gateway  → tool.call  requestId=\(.requestId)  outcome=\(.outcome)  actor=\(.actor)"' <<<"$GW"
 echo "  (Bob en la auditoría del gateway, nunca en la del sandbox:)"
 jq -r '.[] | select(.actor=="usr_bob") | "  gateway  → tool.call  outcome=\(.outcome)  reason=\(.reason)  actor=\(.actor)"' <<<"$GW"
-"${COMPOSE[@]}" exec -T agent-sandbox sh -c 'grep -c usr_bob /var/lib/agent-sandbox/journal.jsonl || true' | sed 's/^/  eventos de usr_bob en el sandbox: /'
+{ sandbox_journal | grep -c usr_bob || true; } | sed 's/^/  eventos de usr_bob en el sandbox: /'
 
 say "Herramientas desde el invitado (ADR 0009): invoice_audit.wasm llama finance.* a través del gateway"
 UPLOAD_ARGS=$(jq -n --rawfile w <(base64 < "$G/invoice_audit.wasm" | tr -d '\n') '{wasm_base64:$w}')
@@ -70,7 +70,7 @@ call_tool "$CAROL" sandbox.run "$(jq -n --arg m "$AUDIT_MODULE" '{module:$m, cap
   jq -r '.structuredContent.error | "  [\(.code)] \(.message)", (.details[] | "    - \(.)")'
 
 say "Auditorías cruzadas de las herramientas: X-Request-Id <ejecución>.t<n> en el gateway"
-"${COMPOSE[@]}" exec -T agent-sandbox sh -c 'cat /var/lib/agent-sandbox/journal.jsonl' |
+sandbox_journal |
   jq -r --arg id "$TOOLS_EXECUTION" 'select(.execution_id==$id and (.event|startswith("tool_"))) |
     "  sandbox  → \(.event)  #\(.sequence) \(.tool)  " + (if .event=="tool_requested" then "granted=\(.granted)" else "status=\(.status) \(.elapsed_ms)ms" end)'
 api GET "/audit?limit=50" "$AUDITOR" |

@@ -35,6 +35,9 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
+# Invariantes de la política para las pruebas de propiedades de la frontera MCP (ADR 0012).
+sandbox-domain = { workspace = true, features = ["invariants"] }
 http.workspace = true
 http-body-util.workspace = true
 tempfile.workspace = true

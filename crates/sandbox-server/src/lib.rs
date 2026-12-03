@@ -1,6 +1,7 @@
 //! Servidor MCP del sandbox y raíz de composición (ADR 0001, 0007).
 
 pub mod auth;
+pub mod confinement;
 pub mod mcp;
 
 use std::sync::Arc;

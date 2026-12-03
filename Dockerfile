@@ -1,4 +1,4 @@
-# Imagen de producción del agent-sandbox: binario estático en una base mínima, usuario sin privilegios.
+# Imagen de producción del agent-sandbox: binario en una base distroless, usuario sin privilegios (ADR 0012).
 FROM rust:1.100-slim-bookworm AS build
 WORKDIR /src
 COPY . .
@@ -17,17 +17,21 @@ COPY scripts/fetch-runtimes.sh /src/scripts/fetch-runtimes.sh
 RUN /src/scripts/fetch-runtimes.sh /opt/agent-sandbox/runtimes \
  && rm -rf /opt/agent-sandbox/runtimes/.cache
 
-FROM debian:bookworm-slim
-# Raíces de CA: el cliente del MCP Gateway (rustls) verifica TLS con el almacén del sistema.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
- && rm -rf /var/lib/apt/lists/*
-RUN useradd --system --uid 10001 --home-dir /var/lib/agent-sandbox sandbox \
- && mkdir -p /var/lib/agent-sandbox /etc/agent-sandbox \
- && chown sandbox /var/lib/agent-sandbox
+# Directorios del proceso, con dueño, preparados aquí: la imagen final no tiene shell.
+FROM debian:bookworm-slim AS layout
+RUN mkdir -p /layout/var/lib/agent-sandbox /layout/etc/agent-sandbox \
+ && chown 10001:10001 /layout/var/lib/agent-sandbox
+
+# Final (ADR 0012): distroless con glibc, raíces de CA y nada más (sin shell, sin gestor de
+# paquetes, sin utilidades): si algo escapara del motor no encontraría con qué seguir.
+# Fijada por digest; actualizarla es un cambio deliberado.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+COPY --from=layout /layout/ /
 COPY --from=build /usr/local/bin/agent-sandbox /usr/local/bin/agent-sandbox
 COPY --from=runtimes /opt/agent-sandbox/runtimes /opt/agent-sandbox/runtimes
-USER sandbox
+# Mismo uid que la imagen anterior (los volúmenes existentes siguen siendo suyos); sin entrada en
+# /etc/passwd no hace falta: el proceso solo necesita un uid sin privilegios.
+USER 10001:10001
 ENV SANDBOX_CONFIG=/etc/agent-sandbox/sandbox.toml \
     SANDBOX_LISTEN=0.0.0.0:7700 \
     LOG_FORMAT=json

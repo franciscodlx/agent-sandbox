@@ -90,7 +90,7 @@ Se construye por iteraciones; cada una deja `scripts/check.sh` en verde.
 | 6 | Herramientas desde el invitado: ABI `agent_sandbox_tools`, `ToolSession` (concesión, presupuesto `tool_calls`, auditoría antes y después), cliente de servicio por tenant con `client_credentials`, `X-Request-Id` cruzado, ADR 0009 | ✅ |
 | 7 | Rendimiento y operación: caché de módulos compilados por digest (p50 24 ms → 0.2 ms), pool de instancias, admisión por tenant + global (`overloaded`), métricas Prometheus derivadas de la bitácora, trazas OTLP con `traceparent` hacia el gateway, alertas validadas con promtool, ADR 0010 | ✅ |
 | 8 | Runtimes de lenguaje: Python 3.15 y QuickJS (WASI) instalados por el operador con SHA-256 fijado; `run` con `script`; `/runtime` reservada y de solo lectura; intérpretes fijados en caché; ADR 0011 | ✅ |
-| 9 | Endurecimiento: contenedor sin privilegios, seccomp, fuzzing de la política, CI | ⏳ |
+| 9 | Endurecimiento: imagen distroless sin shell, seccomp medido con `strace` (filtros de `socket`/`clone`/`ioctl`), `self-check` del confinamiento real, invariantes de la política con proptest + cargo-fuzz, cargo-deny, CI en el hub, ADR 0012 | ✅ |
 
 ## Desarrollo
 
@@ -103,6 +103,10 @@ scripts/build-guests.sh                    # compila los invitados de ejemplo (R
 scripts/demo-engine.sh                     # recorrido: límites, traps, intento de escape
 scripts/demo-volumes.sh                    # volumen ro, espacio de trabajo, artefactos, cuota de disco
 scripts/check-ops.sh                       # promtool: reglas y alertas de ops/prometheus
+scripts/fuzz.sh                            # cargo-fuzz (nightly en Docker): authorize y paths, 60 s cada uno
+scripts/deny.sh                            # cargo-deny: avisos RustSec, licencias, orígenes (deny.toml)
+scripts/check-container.sh                 # imagen endurecida: healthy + self-check + recorrido MCP bajo seccomp
+scripts/seccomp-trace.sh                   # remide syscalls con strace y las compara con el perfil seccomp
 scripts/cargo.sh run --release -q -p sandbox-infrastructure --example bench -- \
   examples/guests/target/wasm32-wasip1/release/fib.wasm --runs 200 --concurrency 4 -- 20   # sin caché / caché / pool
 scripts/cargo.sh run -q -p sandbox-server -- check-config --config config/sandbox.example.toml

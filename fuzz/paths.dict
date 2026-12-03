@@ -1,0 +1,11 @@
+# Diccionario de libFuzzer para rutas: piezas que suelen romper normalizadores.
+"/"
+"//"
+"."
+".."
+"/runtime"
+"/runtime/"
+"runtime"
+"\\"
+"\x00"
+"%2e%2e"

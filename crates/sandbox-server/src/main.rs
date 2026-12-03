@@ -5,6 +5,7 @@
 //! agent-sandbox check-config --config sandbox.toml valida configuración y políticas
 //! agent-sandbox token generate                     credencial de servicio nueva + su hash
 //! echo -n "$TOKEN" | agent-sandbox token hash       hash SHA-256 para la configuración
+//! agent-sandbox self-check                         confinamiento real del proceso (contenedor)
 //! ```
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -17,6 +18,7 @@ use clap::{Parser, Subcommand};
 use sandbox_infrastructure::telemetry::{TelemetryConfig, TelemetryGuard, init_tracing, install_prometheus};
 use sandbox_infrastructure::{InstalledRuntimes, SandboxConfig};
 use sandbox_server::auth::{ServiceTokens, hash_token};
+use sandbox_server::confinement;
 use sandbox_server::{MCP_PATH, http_settings, metrics_router, router, services};
 
 #[derive(Debug, Parser)]
@@ -50,6 +52,9 @@ enum Command {
         #[arg(long, env = "SANDBOX_LISTEN", default_value = "127.0.0.1:7700")]
         listen: SocketAddr,
     },
+    /// Comprueba el confinamiento del proceso: uid, capacidades, `no_new_privs`, seccomp, raíz de
+    /// solo lectura y ausencia de shell. Falla si falta alguno (`docker exec … self-check`).
+    SelfCheck,
     /// Credenciales de servicio.
     Token {
         #[command(subcommand)]
@@ -170,6 +175,20 @@ fn generate_token() -> String {
     )
 }
 
+fn self_check() -> Result<(), String> {
+    let checks = confinement::current()?;
+    for check in &checks {
+        let mark = if check.passed { '✓' } else { '✗' };
+        println!("{mark} {:<24} {}", check.name, check.detail);
+    }
+    let failed = checks.iter().filter(|c| !c.passed).count();
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err(format!("{failed} capa(s) de confinamiento ausentes"))
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -214,6 +233,7 @@ async fn main() -> ExitCode {
             Ok(())
         }),
         Command::Healthcheck { listen } => healthcheck(listen),
+        Command::SelfCheck => self_check(),
         Command::Token {
             action: TokenAction::Generate,
         } => {

@@ -141,6 +141,11 @@ WasmtimeEngine::execute(Job)
 | Métricas y auditoría cuentan lo mismo | `MeteredJournal` cuenta solo eventos registrados |
 | El invitado no puede inflar la cardinalidad de métricas | Herramientas negadas se etiquetan `-` |
 | El secreto del cliente de servicio no llega al invitado ni a la bitácora | Vive en el adaptador (`Secret`, `Debug` oculto); el invitado solo ve resultados |
+| La política nunca concede de más, nunca deniega sin motivo y reporta todo, para **cualquier** entrada | `sandbox_domain::invariants` + proptest (cada `cargo test`) + cargo-fuzz (`fuzz/`, CI) |
+| JSON arbitrario en `run` no provoca pánico ni salta la política | `tests/run_input_properties.rs` |
+| Si algo escapara del motor, el proceso no tiene shell, capacidades ni syscalls de más | Imagen distroless, `cap_drop: ALL`, `no-new-privileges`, raíz de solo lectura, seccomp medido (ADR 0012) |
+| Ese confinamiento está aplicado de verdad, no solo declarado | `agent-sandbox self-check` en el proceso real + `scripts/check-container.sh` en el CI |
+| Ninguna dependencia con aviso de seguridad, licencia no permitida ni origen fuera de crates.io | `deny.toml` + job `supply-chain` |
 
 ## Decisiones
 
@@ -155,3 +160,4 @@ WasmtimeEngine::execute(Job)
 - [ADR 0009](adr/0009-herramientas-desde-el-invitado.md) — Herramientas desde el invitado: ABI `agent_sandbox_tools`, `ToolSession`, cliente de servicio por tenant (sin delegación del usuario aún).
 - [ADR 0010](adr/0010-rendimiento-y-operacion.md) — Caché de módulos compilados, pool de instancias, control de admisión y observabilidad (OTLP + Prometheus).
 - [ADR 0011](adr/0011-runtimes-de-lenguaje.md) — Runtimes de lenguaje: intérpretes WASI del operador (Python, JavaScript), scripts del agente, `/runtime` reservada.
+- [ADR 0012](adr/0012-endurecimiento.md) — Endurecimiento: imagen distroless, seccomp medido con filtros de argumentos, `self-check`, invariantes de la política con proptest y cargo-fuzz, cargo-deny, CI en el hub.

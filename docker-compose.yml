@@ -23,8 +23,13 @@ services:
     tmpfs:
       - /tmp
     cap_drop: [ALL]
+    user: "10001:10001"
     security_opt:
       - no-new-privileges:true
+      # Lista blanca de syscalls medida (ADR 0012); lo demás falla con EPERM.
+      - seccomp=./ops/seccomp/agent-sandbox.json
+    # Tope de hilos y procesos: Tokio + compilación paralela caben de sobra.
+    pids_limit: 512
     depends_on: [jaeger]
     restart: unless-stopped
 

@@ -51,7 +51,8 @@ call run "$(jq -n --arg m "$WC" '{module:$m}')" globex | jq -c '.structuredConte
 
 title "Bitácora (últimos eventos, sin contenido)"
 if docker compose ps -q agent-sandbox >/dev/null 2>&1 && [[ -n "$(docker compose ps -q agent-sandbox)" ]]; then
-  docker compose exec -T agent-sandbox sh -c 'tail -n 5 /var/lib/agent-sandbox/journal.jsonl' | jq -c '{event, tenant: .who.tenant, module, result: (.result.termination // .violations)}'
+  # La imagen no tiene shell (ADR 0012): se copia la bitácora fuera en lugar de ejecutar nada dentro.
+  docker compose cp agent-sandbox:/var/lib/agent-sandbox/journal.jsonl - 2>/dev/null | tar -xO | tail -n 5 | jq -c '{event, tenant: .who.tenant, module, result: (.result.termination // .violations)}'
 else
   tail -n 5 .data/journal.jsonl | jq -c '{event, tenant: .who.tenant, module, result: (.result.termination // .violations)}'
 fi

@@ -8,6 +8,8 @@ pub mod capability;
 pub mod execution;
 pub mod files;
 pub mod identity;
+#[cfg(any(test, feature = "invariants"))]
+pub mod invariants;
 pub mod limits;
 pub mod module;
 pub mod outcome;
