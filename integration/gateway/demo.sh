@@ -7,7 +7,7 @@
 source "$(dirname "$0")/lib.sh"
 require
 G="$ROOT/examples/guests/target/wasm32-wasip1/release"
-[[ -f "$G/wordcount.wasm" && -f "$G/invoice_audit.wasm" ]] || "$ROOT/scripts/build-guests.sh" >/dev/null
+[[ -f "$G/wordcount.wasm" && -f "$G/invoice_audit.wasm" && -f "$G/progress.wasm" ]] || "$ROOT/scripts/build-guests.sh" >/dev/null
 
 say "Carol inicia sesión (OAuth 2.1 + PKCE contra el gateway) y su agente lista herramientas"
 CAROL=$(user_token carol@acme.test "tools:read tools:call")
@@ -36,6 +36,23 @@ say "Doble autorización 2/2 — el gateway deja pasar a Carol, pero el SANDBOX 
 call_tool "$CAROL" sandbox.run "$(jq -n --arg m "$MODULE" '{module:$m, limits:{memory_mib:4096},
   capabilities:{wall_clock:true, mounts:[{volume:"poemas", path:"/data", access:"rw"}]}}')" |
   jq -r '.structuredContent.error | "  [\(.code)] \(.message)", (.details[] | "    - \(.)")'
+
+say "sandbox.start_run → get_run → cancel_run (ADR 0013): trabajo largo sin bloquear la llamada del gateway"
+PROGRESS=$(call_tool "$CAROL" sandbox.upload_module "$(jq -n --rawfile w <(base64 < "$G/progress.wasm" | tr -d '\n') '{wasm_base64:$w}')" |
+  jq -r '.structuredContent.module')
+BG=$(call_tool "$CAROL" sandbox.start_run "$(jq -n --arg m "$PROGRESS" '{module:$m, args:["20","400"], limits:{wall_ms:10000}}')" |
+  jq -r '.structuredContent.execution_id')
+echo "  ejecución en segundo plano: $BG"
+call_tool "$CAROL" sandbox.get_run "$(jq -n --arg r "$BG" '{execution_id:$r, wait_ms:3000}')" |
+  jq -r '.structuredContent | "  [\(.state), \(.elapsed_ms) ms] stdout: \(.stdout.content | gsub("\n"; " ⏎ "))"'
+call_tool "$CAROL" sandbox.cancel_run "$(jq -n --arg r "$BG" '{execution_id:$r}')" | jq -c '.structuredContent' | sed 's/^/  /'
+for _ in 1 2 3; do
+  FINAL=$(call_tool "$CAROL" sandbox.get_run "$(jq -n --arg r "$BG" '{execution_id:$r, stdout_offset:999999, wait_ms:3000}')")
+  [[ "$(jq -r '.structuredContent.state' <<<"$FINAL")" == finished ]] && break
+done
+jq -r '.structuredContent.result | "  terminación: \(.termination.kind) · \(.stdout.content | split("\n") | map(select(. != "")) | length) pasos conservados"' <<<"$FINAL"
+echo "  bitácora del sandbox (cada evento con el requestId de la llamada del gateway que lo causó):"
+sandbox_journal | jq -c --arg r "$BG" 'select(.execution_id == $r) | {event, reason, correlation_id, termination: .result.termination.kind}' | sed 's/^/    /'
 
 say "Red interna: ni siquiera desde dentro del compose se llama al sandbox sin la credencial"
 "${COMPOSE[@]}" exec -T gateway sh -c \

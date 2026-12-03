@@ -104,6 +104,7 @@ async fn serve(path: &Path, listen: Option<SocketAddr>) -> Result<(), String> {
         });
     }
     let services = services(&config).await.map_err(|e| e.to_string())?;
+    let background = services.background.clone();
     let app = router(
         services,
         ServiceTokens::new(config.service_token_hashes.clone()),
@@ -122,10 +123,31 @@ async fn serve(path: &Path, listen: Option<SocketAddr>) -> Result<(), String> {
         module_cache = config.engine.module_cache_entries,
         "agent-sandbox escuchando"
     );
+    // Al recibir la señal se cancelan primero las ejecuciones en segundo plano: así las esperas
+    // de `get_run` terminan pronto y el servidor HTTP puede drenar.
+    let cancelling = background.clone();
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
+        .with_graceful_shutdown(async move {
+            shutdown().await;
+            let cancelled = cancelling.cancel_all().await;
+            tracing::info!(cancelled, "ejecuciones en segundo plano canceladas");
+        })
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    drain(&background, config.shutdown_grace).await;
+    Ok(())
+}
+
+/// Espera (acotado) a que las ejecuciones canceladas registren su `Finished` en la bitácora.
+async fn drain(background: &sandbox_application::BackgroundRuns, grace: std::time::Duration) {
+    let deadline = tokio::time::Instant::now() + grace;
+    while background.running() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let left = background.running();
+    if left > 0 {
+        tracing::warn!(left, "apagado: ejecuciones sin terminar al agotar la espera");
+    }
 }
 
 async fn shutdown() {

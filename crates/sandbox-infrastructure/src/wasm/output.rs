@@ -1,12 +1,13 @@
-//! stdout/stderr del invitado capturados en búferes acotados (ADR 0004).
+//! stdout/stderr del invitado capturados en búferes acotados (ADR 0004), visibles mientras la
+//! ejecución corre (ADR 0013): escriben en el [`LiveOutput`] del control de la ejecución.
 
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use sandbox_domain::{BoundedBuffer, CapturedOutput};
+use sandbox_application::control::LiveOutput;
+use sandbox_domain::CapturedOutput;
 use tokio::io::AsyncWrite;
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 use wasmtime_wasi::p2::{OutputStream, Pollable, StreamResult};
@@ -17,23 +18,16 @@ const WRITE_PERMIT: usize = 64 * 1024;
 /// Flujo de salida que nunca falla: lo que excede el límite se descarta y se marca
 /// `truncated`. El invitado no puede usar errores de escritura para sondear el límite.
 #[derive(Debug, Clone)]
-pub(crate) struct CappedPipe(Arc<Mutex<BoundedBuffer>>);
+pub(crate) struct CappedPipe(LiveOutput);
 
 impl CappedPipe {
-    pub(crate) fn new(limit: u64) -> Self {
-        Self(Arc::new(Mutex::new(BoundedBuffer::new(
-            usize::try_from(limit).unwrap_or(usize::MAX),
-        ))))
+    pub(crate) fn new(output: LiveOutput) -> Self {
+        Self(output)
     }
 
-    /// Extrae lo capturado (deja el flujo vacío y sin capacidad).
-    pub(crate) fn take(&self) -> CapturedOutput {
-        std::mem::replace(&mut *self.buffer(), BoundedBuffer::new(0)).into_output()
-    }
-
-    fn buffer(&self) -> MutexGuard<'_, BoundedBuffer> {
-        // Un pánico con el candado tomado no deja el búfer inconsistente: se sigue usando.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Lo capturado (los lectores en vivo siguen viéndolo hasta que la ejecución se descarta).
+    pub(crate) fn captured(&self) -> CapturedOutput {
+        self.0.snapshot()
     }
 }
 
@@ -56,7 +50,7 @@ impl StdoutStream for CappedPipe {
 #[async_trait::async_trait]
 impl OutputStream for CappedPipe {
     fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
-        self.buffer().write(&bytes);
+        self.0.write(&bytes);
         Ok(())
     }
 
@@ -76,7 +70,7 @@ impl Pollable for CappedPipe {
 
 impl AsyncWrite for CappedPipe {
     fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        self.buffer().write(buf);
+        self.0.write(buf);
         Poll::Ready(Ok(buf.len()))
     }
 

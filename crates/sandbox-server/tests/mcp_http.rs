@@ -159,7 +159,17 @@ async fn requests_without_the_service_credential_never_reach_the_tools() {
         .map(|t| t["name"].clone())
         .collect();
     names.sort_by_key(ToString::to_string);
-    assert_eq!(names, ["describe_policy", "run", "upload_module"]);
+    assert_eq!(
+        names,
+        [
+            "cancel_run",
+            "describe_policy",
+            "get_run",
+            "run",
+            "start_run",
+            "upload_module"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -327,4 +337,116 @@ async fn a_script_runs_without_uploading_anything() {
         .call("acme", "run", json!({ "module": format!("sha256:{}", "a".repeat(64)), "script": { "runtime": "toy", "source": "x" } }))
         .await;
     assert_eq!(both["structuredContent"]["error"]["code"], "invalid_input");
+}
+
+/// Escribe "despierto\n" y espera 60 s dentro del host (`poll_oneoff`): un trabajo largo.
+const SLEEPER: &str = r#"(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 1024) "despierto\n")
+  (func (export "_start")
+    (i32.store (i32.const 0) (i32.const 1024))
+    (i32.store (i32.const 4) (i32.const 10))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (i64.store (i32.const 64) (i64.const 1))
+    (i32.store8 (i32.const 72) (i32.const 0))
+    (i32.store (i32.const 80) (i32.const 1))
+    (i64.store (i32.const 88) (i64.const 60000000000))
+    (i64.store (i32.const 96) (i64.const 0))
+    (i32.store16 (i32.const 104) (i32.const 0))
+    (drop (call $poll (i32.const 64) (i32.const 256) (i32.const 1) (i32.const 512)))))"#;
+
+#[tokio::test]
+async fn a_background_run_streams_its_output_and_can_be_cancelled() {
+    let server = Server::start().await;
+    let module = server.upload("acme", SLEEPER).await;
+
+    let started = server
+        .call("acme", "start_run", json!({ "module": module }))
+        .await;
+    assert_eq!(started["isError"], false, "{started}");
+    assert_eq!(started["structuredContent"]["state"], "running");
+    let id = started["structuredContent"]["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let live = server
+        .call("acme", "get_run", json!({ "execution_id": id, "wait_ms": 1500 }))
+        .await;
+    let live = &live["structuredContent"];
+    assert_eq!(live["state"], "running", "{live}");
+    assert_eq!(live["stdout"]["content"], "despierto\n");
+    assert_eq!(live["stdout"]["next_offset"], 10);
+
+    let nothing_new = server
+        .call(
+            "acme",
+            "get_run",
+            json!({ "execution_id": id, "stdout_offset": 10 }),
+        )
+        .await;
+    assert_eq!(nothing_new["structuredContent"]["stdout"]["content"], "");
+
+    for (tenant, tool) in [("globex", "get_run"), ("globex", "cancel_run")] {
+        let foreign = server.call(tenant, tool, json!({ "execution_id": id })).await;
+        assert_eq!(
+            foreign["structuredContent"]["error"]["code"], "run_not_found",
+            "otro tenant no ve ni cancela la ejecución"
+        );
+    }
+
+    let cancel = server
+        .call("acme", "cancel_run", json!({ "execution_id": id }))
+        .await;
+    assert_eq!(cancel["structuredContent"]["cancel"], "requested", "{cancel}");
+    // Con el offset de lo ya leído, la espera dura hasta que termine.
+    let done = server
+        .call(
+            "acme",
+            "get_run",
+            json!({ "execution_id": id, "stdout_offset": 10, "wait_ms": 1500 }),
+        )
+        .await;
+    let done = &done["structuredContent"];
+    assert_eq!(done["state"], "finished", "{done}");
+    assert_eq!(done["cancel_requested"], true);
+    assert_eq!(done["result"]["termination"]["kind"], "cancelled");
+    assert_eq!(done["result"]["stdout"]["content"], "despierto\n");
+
+    let journal = std::fs::read_to_string(server.data.path().join("data/journal.jsonl")).unwrap();
+    let events: Vec<Value> = journal
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let kinds: Vec<&str> = events.iter().map(|e| e["event"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        ["module_stored", "started", "cancel_requested", "finished"]
+    );
+    assert_eq!(events[2]["correlation_id"], "gw-req-77");
+    assert_eq!(events[3]["result"]["termination"]["kind"], "cancelled");
+}
+
+#[tokio::test]
+async fn background_runs_follow_the_same_rules_as_run() {
+    let server = Server::start().await;
+    let denied = server
+        .call(
+            "acme",
+            "start_run",
+            json!({ "module": format!("sha256:{}", "a".repeat(64)), "capabilities": { "wall_clock": true } }),
+        )
+        .await;
+    assert_eq!(denied["structuredContent"]["error"]["code"], "policy_denied");
+
+    let unknown = server
+        .call("acme", "get_run", json!({ "execution_id": "no-existe" }))
+        .await;
+    assert_eq!(unknown["structuredContent"]["error"]["code"], "run_not_found");
+    let malformed = server
+        .call("acme", "cancel_run", json!({ "execution_id": "../x" }))
+        .await;
+    assert_eq!(malformed["structuredContent"]["error"]["code"], "invalid_input");
 }

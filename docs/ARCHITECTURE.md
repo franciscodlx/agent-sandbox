@@ -36,20 +36,24 @@ crates/
 │   ├── execution.rs        ExecutionRequest (programa, args, stdin, archivos de entrada), ExecutionId
 │   ├── program.rs          Program = Module | Script {runtime, source}; RuntimeName; /runtime reservada
 │   ├── files.rs            FileSet (Debug sin contenido)
-│   └── outcome.rs          Termination, Trap, BoundedBuffer, Artifacts, ResourceUsage
+│   └── outcome.rs          Termination (incl. Cancelled), Trap, BoundedBuffer, Artifacts, ResourceUsage
 ├── sandbox-application/    casos de uso + puertos
 │   ├── ports.rs            WasmEngine, ModuleRepository, PolicyRepository, ExecutionJournal, IdGenerator, ToolGateway,
-│   │                       AdmissionControl, RuntimeCatalog
+│   │                       AdmissionControl, RuntimeCatalog, TaskSpawner
 │   ├── tools.rs            ToolSession: presupuesto → forma → concesión → ToolRequested → gateway → ToolCompleted
 │   ├── upload_module.rs    tamaño → validación del binario → almacén → auditoría
-│   ├── run_in_sandbox.rs   política → módulo o intérprete del runtime → admisión (o Throttled) → Started → motor (con ToolSession) → Finished
+│   ├── run_in_sandbox.rs   prepare: política → módulo o intérprete del runtime → admisión (o Throttled) → Started
+│   │                       PreparedRun::execute: motor (con ToolSession y RunControl) → Finished
+│   ├── background.rs       BackgroundRuns: start (prepare + execute en segundo plano) · status · cancel (ADR 0013)
+│   ├── control.rs          RunControl: salida en vivo (LiveOutput) + señal de cancelación
 │   └── describe_policy.rs  qué puede pedir el tenant
 ├── sandbox-infrastructure/ adaptadores
 │   ├── config.rs           TOML validado (deny_unknown_fields) → SandboxConfig + StaticPolicies (ADR 0007)
 │   ├── adapters/           FsModuleRepository (sha256, atómico), JsonlJournal (sin contenido), UuidIds,
 │   │                       McpGatewayTools (client_credentials por tenant, tools/call, ADR 0009),
 │   │                       SemaphoreAdmission (cupo por tenant + global, espera acotada, ADR 0010),
-│   │                       InstalledRuntimes (intérpretes verificados por sha256, ADR 0011)
+│   │                       InstalledRuntimes (intérpretes verificados por sha256, ADR 0011),
+│   │                       TokioSpawner (ejecuciones en segundo plano, ADR 0013)
 │   ├── telemetry.rs        tracing + OTLP, Prometheus, MeteredJournal (métricas derivadas de la bitácora)
 │   └── wasm/               WasmtimeEngine (implementa WasmEngine, ADR 0005)
         ├── engine.rs       compilar (lista blanca + instrumentación), Store por ejecución, clasificación, pool
@@ -61,17 +65,18 @@ crates/
         │                   script y archivos del runtime de solo lectura bajo /runtime
         ├── state.rs        GuestState: WASI + limitador + disco + sesión de herramientas de UNA ejecución
         ├── limiter.rs      ResourceLimiter: memoria (interrumpe), tablas, una instancia
-        ├── output.rs       stdout/stderr acotados que nunca fallan (BoundedBuffer)
+        ├── output.rs       stdout/stderr acotados que nunca fallan, sobre el LiveOutput del RunControl
         ├── clock.rs        reloj virtual determinista
         └── ticker.rs       hilo de épocas (base del límite de tiempo real)
 └── sandbox-server/         adaptador de entrada MCP + raíz de composición (ADR 0007)
     ├── lib.rs              services() y router(): /mcp (rmcp Streamable HTTP, sin sesión) + /healthz
     ├── auth.rs             credencial de servicio (SHA-256, tiempo constante)
-    ├── mcp/mod.rs          herramientas describe_policy · upload_module · run
+    ├── mcp/mod.rs          herramientas describe_policy · upload_module · run · start_run · get_run · cancel_run
     ├── mcp/identity.rs     Principal desde _meta["io.mcp-gateway/identity"]
     ├── mcp/dto.rs          contrato del agente ↔ dominio (validación acumulada)
     ├── mcp/errors.rs       isError con códigos estables
-    └── main.rs             CLI: serve (+ /metrics en server.metrics_listen) · check-config · token generate|hash · healthcheck
+    └── main.rs             CLI: serve (+ /metrics; SIGTERM cancela lo de segundo plano y espera su Finished) · check-config ·
+                            token generate|hash · healthcheck · self-check
 ```
 
 ## Una llamada MCP
@@ -84,6 +89,15 @@ POST /mcp  Authorization: Bearer <credencial del gateway>
   ▶ dto: RunInput → ExecutionRequest                       (si algo es inválido: invalid_input con todos los errores)
   ▶ RunInSandbox (abajo)                                   (fallo de negocio: isError + código estable)
   ▶ RunOutput: termination, stdout/stderr (utf8|base64), artefactos, consumo, límites efectivos
+```
+
+En segundo plano (ADR 0013) el camino es el mismo hasta `Started`; después cambia:
+
+```
+start_run  ▶ RunInSandbox::prepare (política, cupo, Started) ▶ TaskSpawner(execute) ▶ {execution_id, límites}
+get_run    ▶ registro (solo el dueño) ▶ corriendo: stdout/stderr desde *_offset (espera ≤ 20 s si no hay nada nuevo)
+                                       terminada: result = RunOutput
+cancel_run ▶ registro (solo el dueño) ▶ CancelRequested (bitácora) ▶ RunControl::cancel ▶ … Finished(Cancelled)
 ```
 
 ## Una ejecución dentro del motor
@@ -100,13 +114,14 @@ WasmtimeEngine::execute(Job)
      reloj virtual y azar con semilla salvo capacidad; sin red
   5. Store nuevo (ranura del pool si está activo): limitador de memoria, combustible, presupuesto de
      disco, sesión de herramientas, deadline
-  6. select! { invitado · deadline (esperas en el host) · vigilancia de disco (entradas) }
+  6. select! { invitado · deadline (esperas en el host) · vigilancia de disco (entradas) · cancelación }
        └ invitado: instantiate_async + _start.call_async
-           ← épocas: cede cada tick, Interrupt al deadline
+           ← épocas: cede cada tick, Interrupt al deadline o al cancelar (RunControl)
+           ← stdout/stderr → LiveOutput del RunControl (visible en get_run mientras corre)
            ← shims: admit_write antes de cada escritura a archivo, verify_disk tras agrandar
            ← agent_sandbox_tools::call → ToolSession → gateway (la espera cuenta en el tiempo real)
   7. clasificar: I32Exit → Exited · memoria → Memory · DiskQuotaExceeded → Disk ·
-     OutOfFuel → Fuel · Interrupt/timeout → WallTime · trap → Trapped
+     OutOfFuel → Fuel · Interrupt/timeout → WallTime (Cancelled si se pidió cancelar) · trap → Trapped
   8. medición final, artefactos (nuevos/modificados, dentro del límite de salida), borrar espacio de trabajo
 ```
 
@@ -146,6 +161,11 @@ WasmtimeEngine::execute(Job)
 | Si algo escapara del motor, el proceso no tiene shell, capacidades ni syscalls de más | Imagen distroless, `cap_drop: ALL`, `no-new-privileges`, raíz de solo lectura, seccomp medido (ADR 0012) |
 | Ese confinamiento está aplicado de verdad, no solo declarado | `agent-sandbox self-check` en el proceso real + `scripts/check-container.sh` en el CI |
 | Ninguna dependencia con aviso de seguridad, licencia no permitida ni origen fuera de crates.io | `deny.toml` + job `supply-chain` |
+| Una ejecución en segundo plano pasa por lo mismo que `run` (política, cupo, `Started`/`Finished`) | `BackgroundRuns::start` usa `RunInSandbox::prepare` + tests (ADR 0013) |
+| Una ejecución en segundo plano ocupa su cupo hasta que termina | El `AdmissionPermit` viaja en `PreparedRun` + test |
+| Solo el dueño ve, sigue o cancela su ejecución | Registro por principal (tenant + sujeto); otro recibe `run_not_found` + tests |
+| Ninguna cancelación sin auditoría previa | `CancelRequested` antes de la señal + test |
+| Ninguna ejecución queda "corriendo" para siempre | Apagado: `cancel_all` + espera acotada; guardia `Completion` si la tarea muere |
 
 ## Decisiones
 
@@ -161,3 +181,4 @@ WasmtimeEngine::execute(Job)
 - [ADR 0010](adr/0010-rendimiento-y-operacion.md) — Caché de módulos compilados, pool de instancias, control de admisión y observabilidad (OTLP + Prometheus).
 - [ADR 0011](adr/0011-runtimes-de-lenguaje.md) — Runtimes de lenguaje: intérpretes WASI del operador (Python, JavaScript), scripts del agente, `/runtime` reservada.
 - [ADR 0012](adr/0012-endurecimiento.md) — Endurecimiento: imagen distroless, seccomp medido con filtros de argumentos, `self-check`, invariantes de la política con proptest y cargo-fuzz, cargo-deny, CI en el hub.
+- [ADR 0013](adr/0013-ejecuciones-largas.md) — Ejecuciones largas: `start_run`/`get_run`/`cancel_run`, salida en vivo por desplazamientos, cancelación como resultado, retención acotada, apagado ordenado.

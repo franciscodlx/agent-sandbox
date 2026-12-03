@@ -15,6 +15,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use sandbox_application::control::RunControl;
 use sandbox_application::ports::{Job, WasmEngine};
 use sandbox_application::tools::ToolSession;
 use sandbox_domain::{
@@ -86,7 +87,9 @@ fn job(options: &Options, n: usize) -> Result<Job, String> {
         limits: LimitRequest::default(),
     };
     let execution_id = ExecutionId::parse(&format!("bench-{n}")).map_err(|e| e.to_string())?;
+    let authorization = policy.authorize(&request).map_err(|v| format!("{v:?}"))?;
     Ok(Job {
+        control: RunControl::new(authorization.limits().output_bytes),
         tools: ToolSession::offline(principal.clone(), execution_id.clone()),
         execution_id,
         tenant: principal.tenant,
@@ -95,7 +98,7 @@ fn job(options: &Options, n: usize) -> Result<Job, String> {
         args: request.args.clone(),
         stdin: Vec::new(),
         files: FileSet::new(),
-        authorization: policy.authorize(&request).map_err(|v| format!("{v:?}"))?,
+        authorization,
         script: None,
     })
 }

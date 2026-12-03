@@ -21,6 +21,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use sandbox_application::control::RunControl;
 use sandbox_application::ports::{Job, WasmEngine};
 use sandbox_application::tools::ToolSession;
 use sandbox_domain::{
@@ -213,6 +214,7 @@ async fn run(cli: Cli) -> Result<Termination, String> {
     // Sin gateway: aquí toda llamada a herramientas es `denied` (el servidor sí las conecta).
     let tools = ToolSession::offline(request.principal.clone(), execution_id.clone());
     let job = Job {
+        control: RunControl::new(authorization.limits().output_bytes),
         execution_id,
         tenant: request.principal.tenant,
         digest: sandbox_infrastructure::digest_of(&module),

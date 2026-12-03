@@ -3,7 +3,7 @@
 
 use rmcp::model::CallToolResult;
 use sandbox_application::ports::EngineError;
-use sandbox_application::{DescribeError, RunError, UploadError};
+use sandbox_application::{BackgroundError, DescribeError, RunError, UploadError};
 use serde_json::json;
 
 #[derive(Debug)]
@@ -100,6 +100,15 @@ impl From<UploadError> for ToolFailure {
             UploadError::TooLarge { .. } => Self::new("module_too_large", error.to_string()),
             UploadError::Rejected(_) => Self::new("module_rejected", error.to_string()),
             UploadError::Port(port) => Self::internal(&port),
+        }
+    }
+}
+
+impl From<BackgroundError> for ToolFailure {
+    fn from(error: BackgroundError) -> Self {
+        match error {
+            BackgroundError::NotFound(_) => Self::new("run_not_found", error.to_string()),
+            BackgroundError::Port(port) => Self::internal(&port),
         }
     }
 }

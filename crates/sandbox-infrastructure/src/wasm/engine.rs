@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use metrics::histogram;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
+use sandbox_application::control::RunControl;
 use sandbox_application::ports::{EngineError, Job, ModuleBytes, ModuleRejected, WasmEngine};
 use sandbox_application::tools::ToolSession;
 use sandbox_domain::{
@@ -285,8 +286,8 @@ impl Inner {
         let module = self.module_for(&job.digest, &job.module).await?;
         let fs = self.prepare_fs(&job).await?;
 
-        let stdout = CappedPipe::new(limits.output_bytes);
-        let stderr = CappedPipe::new(limits.output_bytes);
+        let stdout = CappedPipe::new(job.control.stdout().clone());
+        let stderr = CappedPipe::new(job.control.stderr().clone());
         let runtime_env = match &job.script {
             Some(script) => self.runtime(&script.runtime)?.env.clone(),
             None => Vec::new(),
@@ -318,12 +319,14 @@ impl Inner {
         let started = Instant::now();
         let deadline = started + limits.wall_time;
         let tick_stats = stats.clone();
+        let control = job.control.clone();
         store.epoch_deadline_callback(move |state| {
             if let Ok(fuel) = state.as_context().get_fuel() {
                 tick_stats.record_fuel_left(fuel);
             }
-            // Cede al runtime en cada tick (un invitado de CPU no acapara el hilo) y corta al llegar al límite.
-            Ok(if Instant::now() >= deadline {
+            // Cede al runtime en cada tick (un invitado de CPU no acapara el hilo) y corta al
+            // llegar al límite o al cancelarse (ADR 0013).
+            Ok(if Instant::now() >= deadline || control.is_cancelled() {
                 UpdateDeadline::Interrupt
             } else {
                 UpdateDeadline::Yield(1)
@@ -350,6 +353,15 @@ impl Inner {
             // Respaldo para esperas dentro del host (p. ej. `poll_oneoff`), donde las épocas no actúan.
             () = tokio::time::sleep_until(deadline.into()) => Termination::LimitExceeded { kind: LimitKind::WallTime },
             () = disk => Termination::LimitExceeded { kind: LimitKind::Disk },
+            // Igual para la cancelación: también corta esperas del host (herramientas, `sleep`).
+            () = cancelled(&job.control) => Termination::Cancelled,
+        };
+        // La interrupción por época no dice por qué se interrumpió: si se pidió cancelar, fue eso.
+        let termination = match termination {
+            Termination::LimitExceeded {
+                kind: LimitKind::WallTime,
+            } if job.control.is_cancelled() => Termination::Cancelled,
+            other => other,
         };
         let wall_time = started.elapsed();
         drop(store);
@@ -358,8 +370,8 @@ impl Inner {
         let (termination, artifacts) = self.finish_fs(fs, termination, job.files, limits).await?;
         Ok(ExecutionOutcome {
             termination,
-            stdout: stdout.take(),
-            stderr: stderr.take(),
+            stdout: stdout.captured(),
+            stderr: stderr.captured(),
             artifacts,
             usage: ResourceUsage {
                 fuel_consumed: limits.fuel.saturating_sub(stats.fuel_left()),
@@ -489,6 +501,16 @@ fn wasi_context(
             .map_err(internal)?;
     }
     Ok(builder.build_p1())
+}
+
+/// Cada cuánto se mira la señal de cancelación fuera del invitado (dentro, la mira cada tick).
+const CANCEL_POLL: Duration = Duration::from_millis(25);
+
+/// Termina cuando se pide cancelar la ejecución.
+async fn cancelled(control: &RunControl) {
+    while !control.is_cancelled() {
+        tokio::time::sleep(CANCEL_POLL).await;
+    }
 }
 
 /// Termina solo si lo escribible crece más de `limit` bytes (o pasa de `max_entries` entradas).

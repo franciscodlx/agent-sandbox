@@ -36,12 +36,13 @@ duplica nada.
 
 | Paso | Quién decide | Resultado |
 |---|---|---|
-| Carol lista herramientas | gateway (rol `sandbox-user`) | ve `sandbox.describe_policy`, `sandbox.upload_module`, `sandbox.run` |
+| Carol lista herramientas | gateway (rol `sandbox-user`) | ve `sandbox.describe_policy`, `sandbox.upload_module`, `sandbox.run`, `sandbox.start_run`, `sandbox.get_run`, `sandbox.cancel_run` |
 | Sube y ejecuta `wordcount` con volumen + espacio de trabajo | ambos | informe como artefacto |
 | Bob llama a `sandbox.run` | **gateway** | `[forbidden]`; el sandbox nunca se entera |
 | Carol pide 4 GiB, reloj real y el volumen en `rw` | **sandbox** | `policy_denied` con los 3 motivos |
 | El gateway llama al sandbox sin credencial desde la red interna | sandbox | 401 |
 | Auditorías | ambos | `requestId` del gateway = `correlation_id` del sandbox |
+| Carol lanza `progress.wasm` con `sandbox.start_run`, lo sigue con `get_run` y lo detiene con `cancel_run` (ADR 0013) | sandbox (solo el dueño la ve) | ninguna llamada espera más de 3 s; `cancelled` con los pasos hechos; `started`/`cancel_requested`/`finished` con el `requestId` de cada llamada |
 | `invoice_audit.wasm` llama `finance.list_overdue_invoices` y `finance.get_invoice` | sandbox (concesión) + gateway (rol del cliente) | informe de facturas vencidas como artefacto |
 | El mismo módulo intenta `finance.approve_payment` | **sandbox** (no concedida) | `denied` dentro del módulo; no sale |
 | Carol pide `capabilities.tools: ["finance.approve_payment"]` | **sandbox** (política) | `policy_denied` |

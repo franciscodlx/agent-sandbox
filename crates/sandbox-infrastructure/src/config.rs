@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use sandbox_application::BackgroundSettings;
 use sandbox_application::ports::{PolicyRepository, PortError};
 use sandbox_domain::{
     Access, EnvName, GuestPath, InputLimits, LimitPolicy, ModuleDigest, ResourceLimits, RuntimeName,
@@ -55,6 +56,9 @@ struct FileConfig {
     engine: EngineSection,
     #[serde(default)]
     admission: AdmissionSection,
+    /// Ejecuciones en segundo plano (ADR 0013).
+    #[serde(default)]
+    background: BackgroundSection,
     /// Salida a las herramientas del MCP Gateway (ADR 0009). Sin esta sección, ningún tenant
     /// puede tener herramientas permitidas.
     gateway: Option<GatewaySection>,
@@ -143,6 +147,31 @@ impl Default for AdmissionSection {
             max_concurrent: default_max_concurrent(),
             max_concurrent_per_tenant: default_per_tenant(),
             queue_timeout_ms: default_queue_timeout_ms(),
+        }
+    }
+}
+
+/// Resultados de `start_run` y apagado ordenado (ADR 0013).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackgroundSection {
+    /// Cuánto se conserva el resultado de una ejecución terminada para `get_run`.
+    #[serde(default = "default_retention_secs")]
+    retention_secs: u64,
+    /// Resultados conservados por tenant; se descartan los más viejos.
+    #[serde(default = "default_max_finished_per_tenant")]
+    max_finished_per_tenant: usize,
+    /// Al apagar: espera máxima para que las ejecuciones canceladas registren su `Finished`.
+    #[serde(default = "default_shutdown_grace_ms")]
+    shutdown_grace_ms: u64,
+}
+
+impl Default for BackgroundSection {
+    fn default() -> Self {
+        Self {
+            retention_secs: default_retention_secs(),
+            max_finished_per_tenant: default_max_finished_per_tenant(),
+            shutdown_grace_ms: default_shutdown_grace_ms(),
         }
     }
 }
@@ -300,6 +329,15 @@ fn default_per_tenant() -> usize {
 fn default_queue_timeout_ms() -> u64 {
     2_000
 }
+fn default_retention_secs() -> u64 {
+    900
+}
+fn default_max_finished_per_tenant() -> usize {
+    32
+}
+fn default_shutdown_grace_ms() -> u64 {
+    10_000
+}
 fn default_tool_calls() -> u64 {
     8
 }
@@ -353,6 +391,10 @@ pub struct SandboxConfig {
     /// `None` si no hay `[gateway]`: entonces ningún tenant tiene herramientas.
     pub gateway: Option<GatewaySettings>,
     pub admission: AdmissionSettings,
+    /// Retención de resultados de las ejecuciones en segundo plano.
+    pub background: BackgroundSettings,
+    /// Al apagar, cuánto esperar a que las ejecuciones canceladas terminen y se auditen.
+    pub shutdown_grace: Duration,
     /// Dónde servir `/metrics`; `None` = no se sirven.
     pub metrics_listen: Option<SocketAddr>,
     /// Intérpretes a cargar y verificar al arrancar (sus archivos ya están en `engine.runtimes`).
@@ -431,6 +473,7 @@ impl SandboxConfig {
             per_tenant,
         } = tenants(&file, &engine.volumes, &engine.runtimes, env)?;
         let admission = admission_settings(&file.admission, per_tenant)?;
+        let background = background_settings(&file.background)?;
         check_pooling(&engine, &admission, &by_tenant)?;
         let gateway = file
             .gateway
@@ -450,6 +493,8 @@ impl SandboxConfig {
             policies: StaticPolicies(Arc::new(by_tenant)),
             gateway,
             admission,
+            background,
+            shutdown_grace: Duration::from_millis(file.background.shutdown_grace_ms),
             metrics_listen,
             runtimes,
         })
@@ -607,6 +652,19 @@ fn tenants(
         }
     }
     Ok(out)
+}
+
+fn background_settings(section: &BackgroundSection) -> Result<BackgroundSettings, ConfigError> {
+    if section.retention_secs == 0 || section.max_finished_per_tenant == 0 {
+        return Err(invalid(
+            "background.retention_secs y background.max_finished_per_tenant deben ser mayores que 0 \
+             (sin retención, `get_run` nunca vería el resultado)",
+        ));
+    }
+    Ok(BackgroundSettings {
+        retention: Duration::from_secs(section.retention_secs),
+        max_finished_per_tenant: section.max_finished_per_tenant,
+    })
 }
 
 fn admission_settings(
@@ -968,6 +1026,25 @@ gateway_client = { client_id = "svc-sandbox-acme", client_secret_env = "ACME_SEC
         let too_many = format!("[admission]\nmax_concurrent = 32\n{pooled}");
         let error = SandboxConfig::parse(&too_many, Path::new(".")).unwrap_err();
         assert!(error.to_string().contains("max_instances"), "{error}");
+    }
+
+    #[test]
+    fn background_retention_has_defaults_and_cannot_be_zero() {
+        let loaded = SandboxConfig::parse(&config(ACME), Path::new(".")).unwrap();
+        assert_eq!(loaded.background.retention, Duration::from_secs(900));
+        assert_eq!(loaded.background.max_finished_per_tenant, 32);
+        assert_eq!(loaded.shutdown_grace, Duration::from_secs(10));
+
+        let custom = format!(
+            "[background]\nretention_secs = 60\nshutdown_grace_ms = 500\n{}",
+            config(ACME)
+        );
+        let loaded = SandboxConfig::parse(&custom, Path::new(".")).unwrap();
+        assert_eq!(loaded.background.retention, Duration::from_secs(60));
+        assert_eq!(loaded.shutdown_grace, Duration::from_millis(500));
+
+        let none = format!("[background]\nmax_finished_per_tenant = 0\n{}", config(ACME));
+        assert!(SandboxConfig::parse(&none, Path::new(".")).is_err());
     }
 
     #[test]

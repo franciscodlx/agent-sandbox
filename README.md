@@ -26,6 +26,7 @@ agente ─▶ MCP Gateway ─▶ agent-sandbox ─▶ [ política → autorizaci
 | Acapara el host con ejecuciones simultáneas | Admisión con cupo por tenant y global, espera acotada y `overloaded` reintentable (ADR 0010). |
 | Un tenant usa módulos de otro | Almacén direccionado por contenido y particionado por tenant. |
 | Usa herramientas que no debe, o sin parar | Solo las que la política permite **y** el `run` pide; presupuesto `tool_calls` que cuenta cada intento; el gateway vuelve a autorizar (ADR 0009). |
+| Un trabajo largo choca con los timeouts, no muestra avance y no se puede parar | `start_run` responde al instante; `get_run` da la salida nueva por desplazamientos (espera hasta 20 s); `cancel_run` la corta en milisegundos conservando lo hecho (ADR 0013). |
 | "¿Quién ejecutó qué, con qué permisos?" | Bitácora: subida, rechazo, inicio (con autorización completa), cada herramienta pedida y su resultado, y fin. |
 
 ## Empezar
@@ -37,6 +38,7 @@ scripts/build-guests.sh          # invitados de ejemplo (Rust → wasm32-wasip1)
 scripts/demo-mcp.sh              # describe_policy → upload_module → run, denegaciones, aislamiento entre tenants
 scripts/demo-ops.sh              # caché de módulos, overloaded, métricas, reglas/alertas y trazas
 scripts/demo-runtimes.sh         # Python y JavaScript sin subir binarios; intentos de escape; límites
+scripts/demo-background.sh       # start_run → get_run con offsets y espera → cancel_run, bitácora y métricas
 ```
 
 ### Detrás del MCP Gateway (como se usa de verdad)
@@ -55,6 +57,9 @@ Ver [integration/gateway/README.md](integration/gateway/README.md).
 | `describe_policy` | Qué puede pedir tu tenant: límites por defecto y máximos, volúmenes, espacio de trabajo, env, reloj, azar, herramientas. |
 | `upload_module` | `{wasm_base64}` → `{module: "sha256:…"}`. Idempotente. |
 | `run` | `{module \| script: {runtime, source}, args, stdin, files, capabilities, limits}` → `termination`, stdout/stderr, `artifacts`, consumo. Agotar un límite no es error. |
+| `start_run` | Lo mismo que `run`, pero responde al arrancar: `{execution_id, state: "running", limits}`. |
+| `get_run` | `{execution_id, stdout_offset, stderr_offset, wait_ms}` → mientras corre, la salida nueva con `next_offset`; al terminar, `result` (= respuesta de `run`). Solo el dueño la ve. |
+| `cancel_run` | `{execution_id}` → `requested` \| `already_requested` \| `already_finished`; termina con `termination.kind = "cancelled"`. |
 
 Cada petición necesita `Authorization: Bearer <credencial de servicio>` (la del MCP Gateway) y la
 identidad en `_meta["io.mcp-gateway/identity"] = {tenantId, subject}`. Los fallos llegan como
@@ -91,6 +96,7 @@ Se construye por iteraciones; cada una deja `scripts/check.sh` en verde.
 | 7 | Rendimiento y operación: caché de módulos compilados por digest (p50 24 ms → 0.2 ms), pool de instancias, admisión por tenant + global (`overloaded`), métricas Prometheus derivadas de la bitácora, trazas OTLP con `traceparent` hacia el gateway, alertas validadas con promtool, ADR 0010 | ✅ |
 | 8 | Runtimes de lenguaje: Python 3.15 y QuickJS (WASI) instalados por el operador con SHA-256 fijado; `run` con `script`; `/runtime` reservada y de solo lectura; intérpretes fijados en caché; ADR 0011 | ✅ |
 | 9 | Endurecimiento: imagen distroless sin shell, seccomp medido con `strace` (filtros de `socket`/`clone`/`ioctl`), `self-check` del confinamiento real, invariantes de la política con proptest + cargo-fuzz, cargo-deny, CI en el hub, ADR 0012 | ✅ |
+| 10 | Ejecuciones largas: `start_run`/`get_run`/`cancel_run`, salida en vivo por desplazamientos con espera acotada, `Termination::Cancelled` auditada, cupo retenido hasta el final, retención por tenant, apagado ordenado, ADR 0013 | ✅ |
 
 ## Desarrollo
 

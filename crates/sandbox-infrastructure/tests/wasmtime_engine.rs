@@ -406,3 +406,96 @@ async fn a_cpu_bound_guest_does_not_starve_other_executions() {
         "el bucle cedió el hilo: {latency:?}"
     );
 }
+
+// ---------- Cancelación y salida en vivo (ADR 0013) ----------
+
+/// Lanza el trabajo y devuelve su control (para leer la salida y cancelar) y el resultado futuro.
+fn launch(
+    wat: &str,
+    configure: impl FnOnce(&mut ExecutionRequest),
+) -> (
+    sandbox_application::control::RunControl,
+    tokio::task::JoinHandle<Result<ExecutionOutcome, EngineError>>,
+) {
+    let job = job_with(wasm(wat), configure);
+    let control = job.control.clone();
+    (control, tokio::spawn(engine().execute(job)))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn output_is_visible_while_running_and_cancel_stops_a_cpu_loop() {
+    let (control, running) = launch(
+        &guest(
+            "",
+            "empezando\\n",
+            "(call $write (i32.const 1) (i32.const 1024) (i32.const 10)) (loop (br 0))",
+        ),
+        |r| {
+            r.limits.fuel = Some(u64::MAX / 4);
+            r.limits.wall_time = Some(Duration::from_secs(20));
+        },
+    );
+    let mut waited = Duration::ZERO;
+    while control.stdout().snapshot().bytes.is_empty() {
+        assert!(
+            waited < Duration::from_secs(5),
+            "la salida no apareció mientras corría"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        waited += Duration::from_millis(5);
+    }
+    assert!(
+        !running.is_finished(),
+        "debe seguir corriendo: la salida se ve antes del final"
+    );
+    assert_eq!(control.stdout().snapshot().lossy(), "empezando\n");
+
+    let cancelled_at = std::time::Instant::now();
+    assert!(control.cancel());
+    let outcome = running.await.unwrap().unwrap();
+    assert_eq!(outcome.termination, Termination::Cancelled);
+    assert_eq!(
+        outcome.stdout.lossy(),
+        "empezando\n",
+        "la salida hasta el corte se conserva"
+    );
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        cancelled_at.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_also_stops_a_guest_waiting_inside_the_host() {
+    let imports = r#"(import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))"#;
+    let body = r"
+      (i64.store (i32.const 64) (i64.const 1))
+      (i32.store8 (i32.const 72) (i32.const 0))
+      (i32.store (i32.const 80) (i32.const 1))
+      (i64.store (i32.const 88) (i64.const 60000000000))  ;; 60 s
+      (i64.store (i32.const 96) (i64.const 0))
+      (i32.store16 (i32.const 104) (i32.const 0))
+      (drop (call $poll (i32.const 64) (i32.const 256) (i32.const 1) (i32.const 512)))";
+    let (control, running) = launch(&guest(imports, "", body), |r| {
+        r.capabilities.wall_clock = true;
+        r.limits.wall_time = Some(Duration::from_secs(20));
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    control.cancel();
+    let outcome = running.await.unwrap().unwrap();
+    assert_eq!(outcome.termination, Termination::Cancelled);
+    assert!(
+        outcome.usage.wall_time < Duration::from_secs(2),
+        "{:?}",
+        outcome.usage.wall_time
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_after_the_guest_exits_changes_nothing() {
+    let (control, running) = launch(&guest("", "", "(call $proc_exit (i32.const 3))"), |_| {});
+    let outcome = running.await.unwrap().unwrap();
+    control.cancel();
+    assert_eq!(outcome.termination, Termination::Exited { code: 3 });
+}

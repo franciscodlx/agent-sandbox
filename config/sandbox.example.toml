@@ -19,6 +19,12 @@ service_token_sha256 = ["a810695fa5b1ba09fe6c7440b3c64310ba748763e6d0df1b4f4ca79
 # max_concurrent_per_tenant = 8     # cada tenant puede fijar el suyo con `max_concurrent`
 # queue_timeout_ms = 2_000          # espera máxima de un cupo; después, `overloaded`
 
+# Ejecuciones en segundo plano (ADR 0013). Valores por defecto:
+# [background]
+# retention_secs = 900              # cuánto se conserva un resultado para `get_run`
+# max_finished_per_tenant = 32      # resultados conservados por tenant
+# shutdown_grace_ms = 10_000        # al apagar, espera para que las canceladas se auditen
+
 # Herramientas del invitado (ADR 0009): el módulo llama herramientas del MCP Gateway con la ABI
 # `agent_sandbox_tools`; el sandbox las pide como cliente de servicio del tenant. Descomenta y
 # añade a un tenant `capabilities.tools` + `[tenants.gateway_client]` (ver integration/gateway).

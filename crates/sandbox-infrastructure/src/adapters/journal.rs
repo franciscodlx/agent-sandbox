@@ -82,6 +82,7 @@ pub(crate) fn to_json(entry: &JournalEntry) -> Value {
         | JournalEntry::Finished { correlation, .. }
         | JournalEntry::Throttled { correlation, .. }
         | JournalEntry::ToolRequested { correlation, .. }
+        | JournalEntry::CancelRequested { correlation, .. }
         | JournalEntry::ToolCompleted { correlation, .. } => correlation.as_ref().map(CorrelationId::as_str),
     };
     let mut value = match entry {
@@ -135,6 +136,7 @@ pub(crate) fn to_json(entry: &JournalEntry) -> Value {
         }),
         JournalEntry::Throttled { .. }
         | JournalEntry::ToolRequested { .. }
+        | JournalEntry::CancelRequested { .. }
         | JournalEntry::ToolCompleted { .. } => operational_json(entry),
     };
     value["at_ms"] = json!(now_ms());
@@ -142,7 +144,7 @@ pub(crate) fn to_json(entry: &JournalEntry) -> Value {
     value
 }
 
-/// Admisión y herramientas: eventos de una ejecución que no son su inicio ni su fin.
+/// Admisión, herramientas y cancelación: eventos de una ejecución que no son su inicio ni su fin.
 fn operational_json(entry: &JournalEntry) -> Value {
     match entry {
         JournalEntry::Throttled {
@@ -171,6 +173,17 @@ fn operational_json(entry: &JournalEntry) -> Value {
             "sequence": sequence,
             "tool": tool.as_str(),
             "granted": granted,
+        }),
+        JournalEntry::CancelRequested {
+            id,
+            principal,
+            reason,
+            ..
+        } => json!({
+            "event": "cancel_requested",
+            "execution_id": id.as_str(),
+            "who": who(principal),
+            "reason": reason.as_str(),
         }),
         JournalEntry::ToolCompleted {
             id,
@@ -256,6 +269,7 @@ fn termination_json(termination: Termination) -> Value {
             json!({ "kind": "limit_exceeded", "limit": format!("{kind:?}").to_lowercase() })
         }
         Termination::Trapped { trap } => json!({ "kind": "trapped", "trap": format!("{trap:?}") }),
+        Termination::Cancelled => json!({ "kind": "cancelled" }),
     }
 }
 
@@ -343,5 +357,23 @@ mod tests {
         assert_eq!(event["correlation_id"], "gw-req-1");
         assert_eq!(event["program"]["runtime"], "python");
         assert_eq!(event["program"]["source_bytes"], 25);
+    }
+
+    #[test]
+    fn a_cancellation_is_audited_with_its_reason_and_correlation() {
+        let event = to_json(&JournalEntry::CancelRequested {
+            correlation: Some(CorrelationId::parse("gw-req-9").unwrap()),
+            id: sandbox_domain::ExecutionId::parse("e9").unwrap(),
+            principal: principal(),
+            reason: sandbox_application::ports::CancelReason::Requested,
+        });
+        assert_eq!(event["event"], "cancel_requested");
+        assert_eq!(event["execution_id"], "e9");
+        assert_eq!(event["reason"], "requested");
+        assert_eq!(event["correlation_id"], "gw-req-9");
+        assert_eq!(
+            termination_json(Termination::Cancelled),
+            json!({ "kind": "cancelled" })
+        );
     }
 }

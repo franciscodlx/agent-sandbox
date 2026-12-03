@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use sandbox_domain::{
-    Authorization, ExecutionId, ExecutionOutcome, ExecutionRequest, ModuleDigest, PolicyViolation, Program,
-    RuntimeName,
+    Authorization, CorrelationId, ExecutionId, ExecutionOutcome, ExecutionRequest, ModuleDigest,
+    PolicyViolation, Principal, Program, RuntimeName,
 };
 use thiserror::Error;
 
+use crate::control::RunControl;
 use crate::ports::{
     AdmissionControl, AdmissionPermit, EngineError, ExecutionJournal, IdGenerator, Job, JournalEntry,
     ModuleBytes, ModuleRepository, Overloaded, PolicyRepository, PortError, RuntimeCatalog, ScriptJob,
@@ -85,6 +86,13 @@ impl RunInSandbox {
     /// La admisión va después de la política y del módulo: una petición inválida no ocupa cupo
     /// ni espera en cola.
     pub async fn run(&self, request: ExecutionRequest) -> Result<ExecutionReport, RunError> {
+        self.prepare(request).await?.execute().await
+    }
+
+    /// Todo lo anterior al motor: política, autorización, módulo, cupo y `Started`. Si devuelve
+    /// `Ok`, la ejecución ya está auditada y tiene cupo: solo falta [`PreparedRun::execute`]
+    /// (ahora o en segundo plano, ADR 0013).
+    pub async fn prepare(&self, request: ExecutionRequest) -> Result<PreparedRun, RunError> {
         let principal = request.principal.clone();
         let correlation = request.correlation.clone();
         let policy = self
@@ -119,8 +127,8 @@ impl RunInSandbox {
             .executable(&principal.tenant, &request.program, request.args)
             .await?;
 
-        // El cupo se mantiene hasta que el motor termina (se suelta al salir de la función).
-        let _permit = self
+        // El cupo viaja con la ejecución preparada y se suelta cuando termina el motor.
+        let permit = self
             .admit(&principal, correlation.as_ref(), &request.program)
             .await?;
 
@@ -148,45 +156,35 @@ impl RunInSandbox {
                 budget: authorization.limits().tool_calls,
             },
         );
-        let result = self
-            .deps
-            .engine
-            .execute(Job {
-                execution_id: id.clone(),
-                tenant: principal.tenant.clone(),
-                digest,
-                module,
-                args,
-                stdin: request.stdin,
-                files: request.files,
-                authorization: authorization.clone(),
-                script,
-                tools,
-            })
-            .await;
-
-        self.deps
-            .journal
-            .record(JournalEntry::Finished {
-                correlation,
-                id: id.clone(),
-                principal,
-                result: result.clone(),
-            })
-            .await?;
-
-        Ok(ExecutionReport {
-            id,
+        let job = Job {
+            execution_id: id,
+            tenant: principal.tenant.clone(),
+            digest,
+            module,
+            args,
+            stdin: request.stdin,
+            files: request.files,
+            authorization: authorization.clone(),
+            script,
+            tools,
+            control: RunControl::new(authorization.limits().output_bytes),
+        };
+        Ok(PreparedRun {
+            engine: self.deps.engine.clone(),
+            journal: self.deps.journal.clone(),
+            principal,
+            correlation,
             authorization,
-            outcome: result?,
+            job,
+            _permit: permit,
         })
     }
 
     /// Pide un cupo de ejecución; si no lo hay, lo audita (`Throttled`) y rechaza.
     async fn admit(
         &self,
-        principal: &sandbox_domain::Principal,
-        correlation: Option<&sandbox_domain::CorrelationId>,
+        principal: &Principal,
+        correlation: Option<&CorrelationId>,
         program: &Program,
     ) -> Result<AdmissionPermit, RunError> {
         match self.deps.admission.admit(&principal.tenant).await {
@@ -251,6 +249,74 @@ impl RunInSandbox {
                 })
             }
         }
+    }
+}
+
+/// Ejecución autorizada, con cupo y con su `Started` ya auditado; falta correr el motor.
+pub struct PreparedRun {
+    engine: Arc<dyn WasmEngine>,
+    journal: Arc<dyn ExecutionJournal>,
+    principal: Principal,
+    correlation: Option<CorrelationId>,
+    authorization: Authorization,
+    job: Job,
+    /// Se suelta al terminar [`Self::execute`]: hasta entonces la ejecución ocupa su cupo.
+    _permit: AdmissionPermit,
+}
+
+impl std::fmt::Debug for PreparedRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedRun")
+            .field("id", &self.job.execution_id)
+            .field("principal", &self.principal)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedRun {
+    pub fn id(&self) -> &ExecutionId {
+        &self.job.execution_id
+    }
+
+    pub fn principal(&self) -> &Principal {
+        &self.principal
+    }
+
+    pub fn authorization(&self) -> &Authorization {
+        &self.authorization
+    }
+
+    /// Salida en vivo y cancelación de esta ejecución.
+    pub fn control(&self) -> &RunControl {
+        &self.job.control
+    }
+
+    /// Motor y auditoría de fin. El `Finished` se registra pase lo que pase en el motor.
+    pub async fn execute(self) -> Result<ExecutionReport, RunError> {
+        let PreparedRun {
+            engine,
+            journal,
+            principal,
+            correlation,
+            authorization,
+            job,
+            _permit,
+        } = self;
+        let id = job.execution_id.clone();
+        let result = engine.execute(job).await;
+        journal
+            .record(JournalEntry::Finished {
+                correlation,
+                id: id.clone(),
+                principal,
+                result: result.clone(),
+            })
+            .await?;
+        Ok(ExecutionReport {
+            id,
+            authorization,
+            outcome: result?,
+        })
     }
 }
 

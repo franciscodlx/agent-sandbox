@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use sandbox_application::control::RunControl;
 use sandbox_application::ports::Job;
 use sandbox_application::tools::ToolSession;
 use sandbox_domain::{
@@ -60,7 +61,9 @@ pub fn job_for(tenant: &str, module: Arc<[u8]>, configure: impl FnOnce(&mut Exec
     };
     configure(&mut request);
     let execution_id = ExecutionId::parse("test").unwrap();
+    let authorization = policy().authorize(&request).unwrap();
     Job {
+        control: RunControl::new(authorization.limits().output_bytes),
         tools: ToolSession::offline(request.principal.clone(), execution_id.clone()),
         execution_id,
         tenant: request.principal.tenant.clone(),
@@ -69,7 +72,7 @@ pub fn job_for(tenant: &str, module: Arc<[u8]>, configure: impl FnOnce(&mut Exec
         args: request.args.clone(),
         stdin: request.stdin.clone(),
         files: request.files.clone(),
-        authorization: policy().authorize(&request).unwrap(),
+        authorization,
         script: None,
     }
 }

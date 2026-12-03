@@ -181,6 +181,10 @@ enum Observation {
         status: &'static str,
         seconds: Option<f64>,
     },
+    Cancelled {
+        tenant: String,
+        reason: &'static str,
+    },
     Nothing,
 }
 
@@ -232,6 +236,12 @@ fn observe(entry: &JournalEntry) -> Observation {
                 }
             }
         }
+        JournalEntry::CancelRequested {
+            principal, reason, ..
+        } => Observation::Cancelled {
+            tenant: principal.tenant.to_string(),
+            reason: reason.as_str(),
+        },
         JournalEntry::ToolCompleted {
             principal,
             tool,
@@ -283,6 +293,9 @@ impl Observation {
                 counter!("sandbox_tool_calls_total", "tenant" => tenant, "tool" => tool, "status" => status)
                     .increment(1);
             }
+            Observation::Cancelled { tenant, reason } => {
+                counter!("sandbox_cancellations_total", "tenant" => tenant, "reason" => reason).increment(1);
+            }
             Observation::Nothing => {}
         }
     }
@@ -294,6 +307,7 @@ fn termination_label(termination: Termination) -> &'static str {
         Termination::Exited { code: 0 } => "exited_ok",
         Termination::Exited { .. } => "exited_error",
         Termination::Trapped { .. } => "trapped",
+        Termination::Cancelled => "cancelled",
         Termination::LimitExceeded { kind } => match kind {
             LimitKind::Memory => "limit_memory",
             LimitKind::Fuel => "limit_fuel",
@@ -319,5 +333,6 @@ mod tests {
             }),
             "limit_fuel"
         );
+        assert_eq!(termination_label(Termination::Cancelled), "cancelled");
     }
 }

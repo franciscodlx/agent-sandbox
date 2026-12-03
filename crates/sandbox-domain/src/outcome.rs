@@ -47,6 +47,9 @@ pub enum Termination {
     Trapped {
         trap: Trap,
     },
+    /// Se detuvo porque se pidió cancelarla (el agente con `cancel_run` o el apagado del
+    /// servidor). La salida y los artefactos hasta ese momento se conservan (ADR 0013).
+    Cancelled,
 }
 
 impl fmt::Display for Termination {
@@ -55,6 +58,7 @@ impl fmt::Display for Termination {
             Termination::Exited { code } => write!(f, "terminó con código {code}"),
             Termination::LimitExceeded { kind } => write!(f, "límite de {kind} agotado"),
             Termination::Trapped { trap } => write!(f, "trap: {trap}"),
+            Termination::Cancelled => f.write_str("cancelada"),
         }
     }
 }
@@ -111,6 +115,11 @@ impl BoundedBuffer {
 
     pub fn into_output(self) -> CapturedOutput {
         self.output
+    }
+
+    /// Copia de lo capturado hasta ahora (la ejecución puede seguir escribiendo).
+    pub fn snapshot(&self) -> CapturedOutput {
+        self.output.clone()
     }
 }
 
@@ -191,5 +200,16 @@ mod tests {
             })
             .succeeded()
         );
+        assert!(!outcome(Termination::Cancelled).succeeded());
+    }
+
+    #[test]
+    fn a_snapshot_does_not_stop_the_capture() {
+        let mut buffer = BoundedBuffer::new(8);
+        buffer.write(b"uno ");
+        let early = buffer.snapshot();
+        buffer.write(b"dos");
+        assert_eq!(early.lossy(), "uno ");
+        assert_eq!(buffer.into_output().lossy(), "uno dos");
     }
 }

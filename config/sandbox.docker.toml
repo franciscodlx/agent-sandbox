@@ -19,6 +19,12 @@ max_concurrent = 16
 max_concurrent_per_tenant = 8
 queue_timeout_ms = 500
 
+# Ejecuciones en segundo plano (ADR 0013): `start_run` / `get_run` / `cancel_run`.
+[background]
+retention_secs = 900              # cuánto se conserva un resultado para `get_run`
+max_finished_per_tenant = 32      # resultados conservados por tenant (se descartan los más viejos)
+shutdown_grace_ms = 10_000        # al apagar: espera para que las canceladas registren su `Finished`
+
 [storage]
 data_dir = "/var/lib/agent-sandbox"   # volumen con nombre del compose
 journal_fsync = true
@@ -69,7 +75,8 @@ source = "/runtime/src/main.js"
 [[tenants]]
 id = "acme"
 limits.defaults = { memory_mib = 64,  fuel = 1_000_000_000,  wall_ms = 2_000,  output_kib = 64,  disk_mib = 16 }
-limits.ceiling  = { memory_mib = 256, fuel = 20_000_000_000, wall_ms = 10_000, output_kib = 512, disk_mib = 128 }
+# wall_ms hasta 60 s: los trabajos largos van con `start_run` (ADR 0013), no bloquean la llamada.
+limits.ceiling  = { memory_mib = 256, fuel = 20_000_000_000, wall_ms = 60_000, output_kib = 512, disk_mib = 128 }
 [tenants.capabilities]
 workspace = true
 random = true

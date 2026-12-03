@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sandbox_application::ports::{
-    AdmissionControl, AdmissionPermit, EngineError, ExecutionJournal, IdGenerator, Job, JournalEntry,
-    ModuleBytes, ModuleRejected, ModuleRepository, Overloaded, PolicyRepository, PortError, ResolvedRuntime,
-    RuntimeCatalog, RuntimeInfo, ToolGateway, ToolGatewayError, ToolInvocation, ToolReply, WasmEngine,
+    AdmissionControl, AdmissionPermit, BackgroundTask, EngineError, ExecutionJournal, IdGenerator, Job,
+    JournalEntry, ModuleBytes, ModuleRejected, ModuleRepository, Overloaded, PolicyRepository, PortError,
+    ResolvedRuntime, RuntimeCatalog, RuntimeInfo, TaskSpawner, ToolGateway, ToolGatewayError, ToolInvocation,
+    ToolReply, WasmEngine,
 };
 use sandbox_application::tools::ToolResponse;
-use sandbox_application::{RunDependencies, RunInSandbox, UploadModule};
+use sandbox_application::{BackgroundRuns, BackgroundSettings, RunDependencies, RunInSandbox, UploadModule};
 use sandbox_domain::{
     Artifacts, CapabilityRequest, CapturedOutput, ExecutionId, ExecutionOutcome, ExecutionRequest, FileSet,
     GuestPath, LimitPolicy, LimitRequest, ModuleDigest, Principal, Program, ResourceLimits, ResourceUsage,
@@ -137,6 +138,8 @@ pub struct ScriptedEngine {
     pub tool_script: Vec<(String, String)>,
     /// Lo que recibió el "invitado" en cada llamada.
     pub tool_responses: Mutex<Vec<ToolResponse>>,
+    /// Si es `Some`, el "invitado" escribe esto en stdout y espera hasta que lo cancelen.
+    pub until_cancelled: Option<String>,
 }
 
 impl ScriptedEngine {
@@ -146,6 +149,15 @@ impl ScriptedEngine {
             jobs: Mutex::new(Vec::new()),
             tool_script: Vec::new(),
             tool_responses: Mutex::new(Vec::new()),
+            until_cancelled: None,
+        }
+    }
+
+    /// Invitado largo: escribe `stdout` y no termina hasta que se cancela la ejecución.
+    pub fn until_cancelled(stdout: &str) -> Self {
+        Self {
+            until_cancelled: Some(stdout.into()),
+            ..Self::returning(Ok(ok_outcome("")))
         }
     }
 
@@ -167,6 +179,17 @@ impl WasmEngine for ScriptedEngine {
     }
 
     async fn execute(&self, job: Job) -> Result<ExecutionOutcome, EngineError> {
+        if let Some(stdout) = &self.until_cancelled {
+            job.control.stdout().write(stdout.as_bytes());
+            while !job.control.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            return Ok(ExecutionOutcome {
+                termination: Termination::Cancelled,
+                stdout: job.control.stdout().snapshot(),
+                ..ok_outcome("")
+            });
+        }
         for (tool, arguments) in &self.tool_script {
             let response = job.tools.call(tool, arguments.as_bytes().to_vec()).await;
             self.tool_responses.lock().unwrap().push(response);
@@ -292,6 +315,15 @@ impl RuntimeCatalog for FakeRuntimes {
     }
 }
 
+/// Lanza los trabajos en el runtime de Tokio del test.
+pub struct TokioTasks;
+
+impl TaskSpawner for TokioTasks {
+    fn spawn(&self, task: BackgroundTask) {
+        tokio::spawn(task);
+    }
+}
+
 #[derive(Default)]
 pub struct SequentialIds(AtomicUsize);
 
@@ -343,6 +375,15 @@ impl World {
         })
     }
 
+    pub fn background(&self, settings: BackgroundSettings) -> BackgroundRuns {
+        BackgroundRuns::new(
+            self.runner(),
+            self.journal.clone(),
+            Arc::new(TokioTasks),
+            settings,
+        )
+    }
+
     pub fn uploader(&self, max_module_bytes: usize) -> UploadModule {
         UploadModule::new(
             self.policies.clone(),
@@ -368,6 +409,7 @@ impl World {
                 JournalEntry::ToolRequested { granted: true, .. } => "tool_requested",
                 JournalEntry::ToolRequested { granted: false, .. } => "tool_denied",
                 JournalEntry::ToolCompleted { .. } => "tool_completed",
+                JournalEntry::CancelRequested { .. } => "cancel_requested",
             })
             .collect()
     }

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use sandbox_application::PolicyView;
+use sandbox_application::{ExecutionReport, PolicyView};
 use sandbox_domain::{
     Access, CapabilityRequest, CapturedOutput, EnvName, EnvValue, ExecutionOutcome, ExecutionRequest,
     FileSet, GuestPath, LimitKind, LimitRequest, ModuleDigest, Mount, Principal, Program, RelativePath,
@@ -138,6 +138,28 @@ pub struct LimitsInput {
     pub disk_mib: Option<u64>,
     /// Llamadas a herramientas permitidas en la ejecución (concedidas o no, todas cuentan).
     pub tool_calls: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetRunInput {
+    /// Id devuelto por `start_run`.
+    pub execution_id: String,
+    /// Bytes de stdout que ya leíste (`next_offset` de la respuesta anterior): solo llega lo nuevo.
+    #[serde(default)]
+    pub stdout_offset: usize,
+    #[serde(default)]
+    pub stderr_offset: usize,
+    /// Espera hasta N ms (máximo 20000) a que haya salida nueva o termine. 0 = responder ya.
+    #[serde(default)]
+    pub wait_ms: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CancelRunInput {
+    /// Id devuelto por `start_run`.
+    pub execution_id: String,
 }
 
 /// Nombre que recibe el invitado como `argv[0]`.
@@ -317,8 +339,107 @@ pub struct RunOutput {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
+pub struct StartRunOutput {
+    /// Para `get_run` y `cancel_run`.
+    pub execution_id: String,
+    /// Siempre `running`: la ejecución ya está autorizada, auditada y en marcha.
+    pub state: &'static str,
+    pub limits: LimitsOutput,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GetRunOutput {
+    pub execution_id: String,
+    /// `running` | `finished`.
+    pub state: &'static str,
+    /// Mientras corre: tiempo desde el inicio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    pub cancel_requested: bool,
+    /// Mientras corre: stdout nuevo desde `stdout_offset`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<ChunkOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<ChunkOutput>,
+    /// Al terminar: el mismo resultado que devolvería `run` (salida completa incluida).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<RunOutput>,
+}
+
+/// Trozo de un flujo de salida a partir de un desplazamiento en bytes.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChunkOutput {
+    pub content: String,
+    pub encoding: Encoding,
+    /// Desde dónde empieza `content`.
+    pub offset: usize,
+    /// Pásalo como `*_offset` en el siguiente `get_run`.
+    pub next_offset: usize,
+    /// Se alcanzó el límite de salida: lo que siga no se captura.
+    pub truncated: bool,
+}
+
+impl ChunkOutput {
+    /// Lo capturado desde `offset` (acotado a lo que hay).
+    pub fn since(output: &CapturedOutput, offset: usize) -> Self {
+        let offset = offset.min(output.bytes.len());
+        let (content, encoding) = encode(output.bytes[offset..].to_vec());
+        ChunkOutput {
+            content,
+            encoding,
+            offset,
+            next_offset: output.bytes.len(),
+            truncated: output.truncated,
+        }
+    }
+}
+
+impl GetRunOutput {
+    pub fn running(
+        execution_id: String,
+        elapsed: Duration,
+        streams: (&CapturedOutput, &CapturedOutput),
+        offsets: (usize, usize),
+        cancel_requested: bool,
+    ) -> Self {
+        GetRunOutput {
+            execution_id,
+            state: "running",
+            elapsed_ms: Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
+            cancel_requested,
+            stdout: Some(ChunkOutput::since(streams.0, offsets.0)),
+            stderr: Some(ChunkOutput::since(streams.1, offsets.1)),
+            result: None,
+        }
+    }
+
+    pub fn finished(report: ExecutionReport) -> Self {
+        GetRunOutput {
+            execution_id: report.id.to_string(),
+            state: "finished",
+            elapsed_ms: None,
+            cancel_requested: report.outcome.termination == Termination::Cancelled,
+            stdout: None,
+            stderr: None,
+            result: Some(RunOutput::new(
+                report.id.to_string(),
+                report.authorization.limits(),
+                report.outcome,
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CancelRunOutput {
+    pub execution_id: String,
+    /// `requested` | `already_requested` | `already_finished`.
+    pub cancel: &'static str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct TerminationOutput {
-    /// `exited` | `limit_exceeded` | `trapped`.
+    /// `exited` | `limit_exceeded` | `trapped` | `cancelled`.
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<i32>,
@@ -416,6 +537,13 @@ impl From<Termination> for TerminationOutput {
                 trap: Some(format!("{trap:?}").to_lowercase()),
                 message,
             },
+            Termination::Cancelled => TerminationOutput {
+                kind: "cancelled",
+                code: None,
+                limit: None,
+                trap: None,
+                message,
+            },
         }
     }
 }
@@ -466,10 +594,13 @@ impl RunOutput {
             artifacts_truncated: outcome.artifacts.truncated,
             usage: UsageOutput {
                 fuel_consumed: outcome.usage.fuel_consumed,
-                fuel_is_lower_bound: outcome.termination
-                    == (Termination::LimitExceeded {
-                        kind: LimitKind::WallTime,
-                    }),
+                // Cortada desde fuera del invitado: el contador puede no estar sincronizado.
+                fuel_is_lower_bound: matches!(
+                    outcome.termination,
+                    Termination::LimitExceeded {
+                        kind: LimitKind::WallTime
+                    } | Termination::Cancelled
+                ),
                 peak_memory_bytes: outcome.usage.peak_memory_bytes,
                 wall_ms: u64::try_from(outcome.usage.wall_time.as_millis()).unwrap_or(u64::MAX),
                 tool_calls: outcome.usage.tool_calls,
@@ -627,6 +758,23 @@ mod tests {
         assert!(
             parsed.is_err(),
             "pedir `network` debe fallar, no ignorarse en silencio"
+        );
+    }
+
+    #[test]
+    fn chunks_start_at_the_offset_and_tell_where_to_continue() {
+        let output = CapturedOutput {
+            bytes: b"uno\ndos\n".to_vec(),
+            truncated: false,
+        };
+        let first = ChunkOutput::since(&output, 0);
+        assert_eq!((first.content.as_str(), first.next_offset), ("uno\ndos\n", 8));
+        let rest = ChunkOutput::since(&output, 4);
+        assert_eq!((rest.content.as_str(), rest.offset), ("dos\n", 4));
+        let beyond = ChunkOutput::since(&output, 99);
+        assert_eq!(
+            (beyond.content.as_str(), beyond.offset, beyond.next_offset),
+            ("", 8, 8)
         );
     }
 

@@ -2,6 +2,8 @@
 //! infraestructura (Wasmtime, disco, MCP Gateway); los tests usan dobles.
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +14,7 @@ use sandbox_domain::{
 };
 use thiserror::Error;
 
+use crate::control::RunControl;
 use crate::tools::{ToolSession, ToolStatus};
 
 /// Fallo opaco de un adaptador (disco, red, base). El mensaje es para operadores, no para el agente.
@@ -75,6 +78,9 @@ pub struct Job {
     /// Única vía del invitado hacia las herramientas: aplica la concesión, el presupuesto y la
     /// auditoría de cada llamada (ADR 0009).
     pub tools: ToolSession,
+    /// Salida en vivo y señal de cancelación (ADR 0013). El motor escribe stdout/stderr aquí y,
+    /// si se cancela, detiene al invitado con [`sandbox_domain::Termination::Cancelled`].
+    pub control: RunControl,
 }
 
 /// Script listo para el motor: lo coloca, de solo lectura, en `source_path`, y monta los
@@ -151,6 +157,15 @@ pub enum JournalEntry {
         program: Program,
         reason: Overloaded,
     },
+    /// Se pidió detener una ejecución en curso (ADR 0013). Se registra **antes** de dar la señal;
+    /// el `Finished` posterior dice cómo terminó (normalmente `Cancelled`).
+    CancelRequested {
+        correlation: Option<CorrelationId>,
+        id: ExecutionId,
+        /// Dueño de la ejecución (solo él puede cancelarla; en el apagado, el sistema por él).
+        principal: Principal,
+        reason: CancelReason,
+    },
     /// Resultado de una llamada que salió al gateway.
     ToolCompleted {
         correlation: Option<CorrelationId>,
@@ -164,6 +179,24 @@ pub enum JournalEntry {
         /// Detalle para operadores cuando el gateway no respondió (nunca llega al invitado).
         detail: Option<String>,
     },
+}
+
+/// Quién pidió cancelar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelReason {
+    /// El agente, con `cancel_run`.
+    Requested,
+    /// El servidor se está apagando.
+    Shutdown,
+}
+
+impl CancelReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CancelReason::Requested => "requested",
+            CancelReason::Shutdown => "shutdown",
+        }
+    }
 }
 
 /// Bitácora de auditoría. Si no se puede registrar el inicio, no se ejecuta.
@@ -325,4 +358,13 @@ pub struct RuntimeInfo {
 pub trait RuntimeCatalog: Send + Sync {
     async fn resolve(&self, name: &RuntimeName) -> Result<Option<ResolvedRuntime>, PortError>;
     async fn installed(&self) -> Result<Vec<RuntimeInfo>, PortError>;
+}
+
+/// Trabajo en segundo plano: una ejecución que sigue después de responder al agente.
+pub type BackgroundTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+/// Lanza trabajos en segundo plano (el runtime async en producción). La aplicación no depende de
+/// ninguno: decide **qué** corre en segundo plano; el adaptador, **dónde**.
+pub trait TaskSpawner: Send + Sync {
+    fn spawn(&self, task: BackgroundTask);
 }

@@ -12,11 +12,11 @@ use rmcp::transport::streamable_http_server::session::never::NeverSessionManager
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use sandbox_application::ports::WasmEngine as _;
 use sandbox_application::ports::{ToolGateway, ToolGatewayError, ToolInvocation, ToolReply};
-use sandbox_application::{DescribePolicy, RunDependencies, RunInSandbox, UploadModule};
+use sandbox_application::{BackgroundRuns, DescribePolicy, RunDependencies, RunInSandbox, UploadModule};
 use sandbox_infrastructure::telemetry::{MeteredJournal, PrometheusHandle};
 use sandbox_infrastructure::{
     FsModuleRepository, InstalledRuntimes, JsonlJournal, McpGatewayTools, SandboxConfig, SemaphoreAdmission,
-    UuidIds, WasmtimeEngine,
+    TokioSpawner, UuidIds, WasmtimeEngine,
 };
 
 use crate::auth::{ServiceTokens, require_service_token};
@@ -78,24 +78,28 @@ pub async fn services(config: &SandboxConfig) -> Result<Services, BootstrapError
         ),
         None => Arc::new(NoGateway),
     };
+    let run = RunInSandbox::new(RunDependencies {
+        policies: policies.clone(),
+        modules: modules.clone(),
+        engine: engine.clone(),
+        journal: journal.clone(),
+        ids: Arc::new(UuidIds),
+        tools,
+        admission: Arc::new(SemaphoreAdmission::new(config.admission.clone())),
+        runtimes: runtimes.clone(),
+    });
     Ok(Services {
         upload: UploadModule::new(
             policies.clone(),
-            modules.clone(),
-            engine.clone(),
+            modules,
+            engine,
             journal.clone(),
             config.max_module_bytes,
         ),
-        run: RunInSandbox::new(RunDependencies {
-            policies: policies.clone(),
-            modules,
-            engine,
-            journal,
-            ids: Arc::new(UuidIds),
-            tools,
-            admission: Arc::new(SemaphoreAdmission::new(config.admission.clone())),
-            runtimes: runtimes.clone(),
-        }),
+        // Comparte cupos, bitácora y motor con `run`: una ejecución en segundo plano es la misma
+        // ejecución, solo que se responde antes (ADR 0013).
+        background: BackgroundRuns::new(run.clone(), journal, Arc::new(TokioSpawner), config.background),
+        run,
         describe: DescribePolicy::new(policies, runtimes),
     })
 }
