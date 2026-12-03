@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::time::Duration;
 
+use crate::files::FileSet;
 use crate::limits::LimitKind;
 
 /// Trap de WebAssembly, sin detalles del host (rutas, direcciones) que puedan filtrarse.
@@ -113,6 +114,16 @@ impl BoundedBuffer {
     }
 }
 
+/// Archivos nuevos o modificados que el invitado dejó en su espacio de trabajo.
+///
+/// Comparten el límite de salida: se incluyen completos en orden de ruta hasta agotarlo; los
+/// que no caben se omiten y se marca `truncated`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Artifacts {
+    pub files: FileSet,
+    pub truncated: bool,
+}
+
 /// Consumo medido de la ejecución.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ResourceUsage {
@@ -128,6 +139,7 @@ pub struct ExecutionOutcome {
     pub termination: Termination,
     pub stdout: CapturedOutput,
     pub stderr: CapturedOutput,
+    pub artifacts: Artifacts,
     pub usage: ResourceUsage,
 }
 
@@ -165,6 +177,7 @@ mod tests {
             termination,
             stdout: CapturedOutput::default(),
             stderr: CapturedOutput::default(),
+            artifacts: Artifacts::default(),
             usage: ResourceUsage::default(),
         };
         assert!(outcome(Termination::Exited { code: 0 }).succeeded());

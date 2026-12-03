@@ -21,18 +21,23 @@ crates/
 ├── sandbox-domain/         puro: reglas de seguridad
 │   ├── identity.rs         TenantId, Subject, Principal
 │   ├── module.rs           ModuleDigest (sha256, direccionamiento por contenido)
-│   ├── capability.rs       GuestPath, VolumeName, Access, EnvName/EnvValue, ToolName, Grant
+│   ├── capability.rs       GuestPath, RelativePath, VolumeName, Access, EnvName/EnvValue, ToolName, Grant
 │   ├── limits.rs           ResourceLimits, LimitPolicy (defaults ≤ ceiling ≤ ABSOLUTE_MAX)
 │   ├── policy.rs           SandboxPolicy::authorize → Authorization | Vec<PolicyViolation>
-│   ├── execution.rs        ExecutionRequest, ExecutionId
-│   └── outcome.rs          Termination, Trap, BoundedBuffer, ResourceUsage
+│   ├── execution.rs        ExecutionRequest (args, stdin, archivos de entrada), ExecutionId
+│   ├── files.rs            FileSet (Debug sin contenido)
+│   └── outcome.rs          Termination, Trap, BoundedBuffer, Artifacts, ResourceUsage
 ├── sandbox-application/    casos de uso + puertos
 │   ├── ports.rs            WasmEngine, ModuleRepository, PolicyRepository, ExecutionJournal, IdGenerator
 │   ├── upload_module.rs    tamaño → validación del binario → almacén → auditoría
 │   └── run_in_sandbox.rs   política → módulo → Started → motor → Finished
 └── sandbox-infrastructure/ adaptadores
     └── wasm/               WasmtimeEngine (implementa WasmEngine, ADR 0005)
-        ├── engine.rs       compilar + lista blanca de importaciones, Store por ejecución, clasificación de traps
+        ├── engine.rs       compilar (lista blanca + instrumentación), Store por ejecución, clasificación
+        ├── instrument.rs   reescritura del módulo: shims alrededor de escrituras WASI (ADR 0006)
+        ├── disk_quota.rs   agent_sandbox::{admit_write, verify_disk, fd_replaced}: cuota antes de escribir
+        ├── filesystem.rs   volúmenes del tenant, espacio de trabajo efímero, medición, artefactos
+        ├── state.rs        GuestState: WASI + limitador + presupuesto de disco de UNA ejecución
         ├── limiter.rs      ResourceLimiter: memoria (interrumpe), tablas, una instancia
         ├── output.rs       stdout/stderr acotados que nunca fallan (BoundedBuffer)
         ├── clock.rs        reloj virtual determinista
@@ -43,27 +48,20 @@ crates/
 
 ```
 WasmtimeEngine::execute(Job)
-  1. capacidades no entregables aún (volúmenes, herramientas) → CapabilityUnavailable
-  2. compilar · importaciones ⊆ WASI p1 · exporta _start      → Rejected / UnsupportedImport
-  3. WasiCtx: args, stdin, stdout/stderr acotados, solo env concedido,
-     reloj virtual y azar con semilla salvo capacidad; sin preopens ni red
-  4. Store nuevo: limitador de memoria, combustible, deadline = ahora + wall_time
-  5. instantiate_async + _start.call_async   ← callback de épocas: cede cada tick, Interrupt al deadline
-                                              ← timeout_at(deadline): corta esperas en el host
-  6. clasificar: I32Exit → Exited · memoria → Memory · OutOfFuel → Fuel · Interrupt/timeout → WallTime · trap → Trapped
-```
-
-## Flujo de una ejecución
-
-```
-RunInSandbox::run(request)
-  1. política del tenant           (sin política → NoPolicy; tenant desconocido no ejecuta)
-  2. policy.authorize(request)     (violaciones → Denied auditado; el motor nunca se entera)
-  3. módulo del tenant             (ajeno ≡ inexistente: ModuleNotFound, no se filtra qué existe)
-  4. journal: Started              (si falla la auditoría, NO se ejecuta)
-  5. engine.execute(Job)           (Job lleva la Authorization: límites + Grant)
-  6. journal: Finished             (también con errores del motor)
-  7. ExecutionReport               (trap y límite agotado son resultados, no errores)
+  1. capacidades no entregables aún (herramientas) → CapabilityUnavailable
+  2. analizar · importaciones ⊆ WASI p1 · instrumentar escrituras · compilar · exporta _start
+  3. sistema de archivos (spawn_blocking): espacio de trabajo con archivos de entrada (fd 3),
+     volúmenes del tenant <raíz>/tenant-<hex> en el orden pedido; línea base de disco
+  4. WasiCtx: args, stdin, stdout/stderr acotados, solo env concedido, preaperturas concedidas,
+     reloj virtual y azar con semilla salvo capacidad; sin red
+  5. Store nuevo: limitador de memoria, combustible, presupuesto de disco, deadline
+  6. select! { invitado · deadline (esperas en el host) · vigilancia de disco (entradas) }
+       └ invitado: instantiate_async + _start.call_async
+           ← épocas: cede cada tick, Interrupt al deadline
+           ← shims: admit_write antes de cada escritura a archivo, verify_disk tras agrandar
+  7. clasificar: I32Exit → Exited · memoria → Memory · DiskQuotaExceeded → Disk ·
+     OutOfFuel → Fuel · Interrupt/timeout → WallTime · trap → Trapped
+  8. medición final, artefactos (nuevos/modificados, dentro del límite de salida), borrar espacio de trabajo
 ```
 
 ## Invariantes de seguridad
@@ -73,7 +71,10 @@ RunInSandbox::run(request)
 | No se ejecuta sin pasar por la política | `Authorization`/`Grant` sin constructor público fuera del dominio |
 | Lo no pedido no se concede | `Grant::from_authorized` copia solo lo pedido |
 | Sin red | No existe capacidad de red en el dominio (ADR 0003) |
-| Rutas de invitado normalizadas, sin `..` | `GuestPath::parse` |
+| Rutas de invitado normalizadas, sin `..` | `GuestPath::parse`, `RelativePath::parse` |
+| Ninguna ruta sale de un directorio preabierto (ni con `..` ni con enlaces) | `cap-std` en `wasmtime-wasi` + tests con control positivo |
+| Disco de un tenant aislado del de otro (también sin distinguir mayúsculas) | `<raíz>/tenant-<hex del id>` |
+| La cuota de disco se aplica antes de escribir | Instrumentación + `admit_write` (ADR 0006) |
 | Particionado por tenant | Todos los puertos de datos reciben `TenantId` |
 | Ninguna ejecución sin auditoría de inicio | Orden en `RunInSandbox::run` + test |
 | Valores de env, args y stdin fuera de logs | `Debug` manual en `EnvValue` y `ExecutionRequest` |
@@ -85,3 +86,4 @@ RunInSandbox::run(request)
 - [ADR 0003](adr/0003-capacidades-explicitas-deny-by-default.md) — Capacidades explícitas, deny-by-default, sin red.
 - [ADR 0004](adr/0004-limites-de-recursos.md) — Memoria, combustible, épocas y salida.
 - [ADR 0005](adr/0005-motor-wasmtime-wasi-p1-async.md) — WASI preview 1, ejecución async, un `Store` por ejecución.
+- [ADR 0006](adr/0006-volumenes-espacio-de-trabajo-y-cuota-de-disco.md) — Volúmenes, espacio de trabajo efímero y cuota de disco instrumentada.

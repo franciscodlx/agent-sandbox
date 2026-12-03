@@ -1,70 +1,25 @@
 //! Tests del motor Wasmtime con módulos reales escritos en WAT. Sin red ni archivos.
 #![allow(clippy::unwrap_used)]
 
-use std::sync::{Arc, OnceLock};
+mod support;
+
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use sandbox_application::ports::{EngineError, Job, WasmEngine};
 use sandbox_domain::{
-    Access, CapabilityRequest, EnvName, EnvValue, ExecutionId, ExecutionOutcome, ExecutionRequest, GuestPath,
-    LimitKind, LimitPolicy, LimitRequest, ModuleDigest, Mount, Principal, ResourceLimits, SandboxPolicy,
-    Subject, TenantId, Termination, Trap, VolumeName,
+    EnvName, EnvValue, ExecutionOutcome, ExecutionRequest, LimitKind, Termination, ToolName, Trap,
 };
 use sandbox_infrastructure::{EngineSettings, WasmtimeEngine};
-
-const MIB: u64 = 1024 * 1024;
+use support::{MIB, job_for, wasm};
 
 fn engine() -> &'static WasmtimeEngine {
     static ENGINE: OnceLock<WasmtimeEngine> = OnceLock::new();
     ENGINE.get_or_init(|| WasmtimeEngine::new(EngineSettings::default()).unwrap())
 }
 
-fn policy() -> SandboxPolicy {
-    let defaults = ResourceLimits {
-        memory_bytes: 16 * MIB,
-        fuel: 10_000_000,
-        wall_time: Duration::from_secs(5),
-        output_bytes: 64 * 1024,
-    };
-    let ceiling = ResourceLimits {
-        fuel: u64::MAX / 2,
-        wall_time: Duration::from_secs(30),
-        ..defaults
-    };
-    SandboxPolicy::deny_all(LimitPolicy::new(defaults, ceiling).unwrap())
-        .allow_env(EnvName::parse("LANG").unwrap())
-        .allow_env(EnvName::parse("TZ").unwrap())
-        .allow_wall_clock()
-        .allow_random()
-        .allow_volume(VolumeName::parse("scratch").unwrap(), Access::ReadWrite)
-}
-
-fn wasm(wat: &str) -> Arc<[u8]> {
-    Arc::from(wat::parse_str(wat).unwrap())
-}
-
-fn job_with(module: Arc<[u8]>, configure: impl FnOnce(&mut ExecutionRequest)) -> Job {
-    let mut request = ExecutionRequest {
-        principal: Principal {
-            tenant: TenantId::parse("acme").unwrap(),
-            subject: Subject::parse("tests").unwrap(),
-        },
-        module: ModuleDigest::parse(&"0".repeat(64)).unwrap(),
-        args: vec!["guest".into()],
-        stdin: Vec::new(),
-        capabilities: CapabilityRequest::default(),
-        limits: LimitRequest::default(),
-    };
-    configure(&mut request);
-    Job {
-        execution_id: ExecutionId::parse("test").unwrap(),
-        tenant: request.principal.tenant.clone(),
-        digest: request.module.clone(),
-        module,
-        args: request.args.clone(),
-        stdin: request.stdin.clone(),
-        authorization: policy().authorize(&request).unwrap(),
-    }
+fn job_with(module: std::sync::Arc<[u8]>, configure: impl FnOnce(&mut ExecutionRequest)) -> Job {
+    job_for("acme", module, configure)
 }
 
 async fn run(wat: &str, configure: impl FnOnce(&mut ExecutionRequest)) -> ExecutionOutcome {
@@ -420,11 +375,7 @@ fn text_format_is_not_accepted_only_binaries() {
 #[tokio::test]
 async fn capabilities_the_engine_cannot_deliver_yet_are_refused_not_ignored() {
     let job = job_with(wasm(&guest("", "", "")), |r| {
-        r.capabilities.mounts = vec![Mount {
-            volume: VolumeName::parse("scratch").unwrap(),
-            guest: GuestPath::parse("/tmp").unwrap(),
-            access: Access::ReadWrite,
-        }];
+        r.capabilities.tools = [ToolName::parse("github.search").unwrap()].into();
     });
     let error = engine().execute(job).await.unwrap_err();
     assert!(

@@ -1,8 +1,9 @@
 //! `WasmEngine` sobre Wasmtime: un `Store` nuevo por ejecución, WASI preview 1 con solo las
-//! capacidades concedidas, y los cuatro límites del ADR 0004.
+//! capacidades concedidas, y los límites del ADR 0004 (más disco, ADR 0006).
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,15 +11,21 @@ use async_trait::async_trait;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use sandbox_application::ports::{EngineError, Job, ModuleRejected, WasmEngine};
-use sandbox_domain::{ExecutionOutcome, Grant, LimitKind, ResourceUsage, Termination, Trap};
+use sandbox_domain::{
+    Artifacts, ExecutionOutcome, FileSet, Grant, LimitKind, ResourceLimits, ResourceUsage, Termination, Trap,
+};
 use wasmtime::{AsContext, Config, Engine, ExternType, Linker, Module, Store, UpdateDeadline};
 use wasmtime_wasi::p1::WasiP1Ctx;
 use wasmtime_wasi::p2::pipe::MemoryInputPipe;
 use wasmtime_wasi::{I32Exit, WasiCtxBuilder};
 
 use super::clock::VirtualClock;
+use super::disk_quota::{self, DiskBudget, DiskQuotaExceeded};
+use super::filesystem::{DiskUsage, PreparedFs, VolumeSettings, measure};
+use super::instrument;
 use super::limiter::{GuestStats, MemoryLimiter};
 use super::output::CappedPipe;
+use super::state::GuestState;
 use super::ticker::EpochTicker;
 
 /// Función de entrada de un módulo WASI "comando".
@@ -27,7 +34,7 @@ const ENTRYPOINT: &str = "_start";
 const DETERMINISTIC_SEED: u64 = 0x5EED_5A2D_B0C5;
 
 /// Ajustes del motor (no de cada ejecución: esos vienen de la política).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineSettings {
     /// Cada cuánto avanza la época: granularidad del límite de tiempo real y del cede al runtime.
     pub epoch_tick: Duration,
@@ -35,6 +42,8 @@ pub struct EngineSettings {
     pub max_wasm_stack: usize,
     /// Elementos máximos por tabla (punteros a función).
     pub max_table_elements: usize,
+    /// Volúmenes del host y espacios de trabajo.
+    pub volumes: VolumeSettings,
 }
 
 impl Default for EngineSettings {
@@ -43,14 +52,9 @@ impl Default for EngineSettings {
             epoch_tick: Duration::from_millis(10),
             max_wasm_stack: 512 * 1024,
             max_table_elements: 10_000,
+            volumes: VolumeSettings::default(),
         }
     }
-}
-
-/// Estado de cada `Store`: el contexto WASI del invitado y su limitador.
-struct GuestState {
-    wasi: WasiP1Ctx,
-    limiter: MemoryLimiter,
 }
 
 /// Motor Wasmtime. Barato de clonar; comparte el compilador y el hilo de épocas.
@@ -61,8 +65,10 @@ pub struct WasmtimeEngine {
 
 struct Inner {
     engine: Engine,
+    /// WASI p1 + las funciones de contabilidad que llaman los shims de la instrumentación.
     linker: Linker<GuestState>,
-    /// `(módulo, nombre)` de cada función que el sandbox ofrece al invitado.
+    /// `(módulo, nombre)` de cada función que un módulo **puede importar**: solo WASI. Las de
+    /// contabilidad las añade la instrumentación, nunca el autor del módulo.
     supported_imports: BTreeSet<(String, String)>,
     settings: EngineSettings,
     _ticker: EpochTicker,
@@ -89,15 +95,13 @@ impl WasmtimeEngine {
         wasmtime_wasi::p1::add_to_linker_async(&mut linker, |state: &mut GuestState| &mut state.wasi)
             .map_err(internal)?;
         let supported_imports = {
-            let mut probe = Store::new(
-                &engine,
-                GuestState::new(WasiCtxBuilder::new().build_p1(), 0, 0, 0),
-            );
+            let mut probe = Store::new(&engine, GuestState::probe());
             linker
                 .iter(&mut probe)
                 .map(|(module, name, _)| (module.to_owned(), name.to_owned()))
                 .collect()
         };
+        disk_quota::install(&mut linker).map_err(internal)?;
 
         let ticker = EpochTicker::start(engine.clone(), settings.epoch_tick).map_err(internal)?;
         Ok(Self {
@@ -127,10 +131,12 @@ impl WasmEngine for WasmtimeEngine {
 }
 
 impl GuestState {
-    fn new(wasi: WasiP1Ctx, memory_bytes: u64, table_elements: usize, fuel: u64) -> Self {
+    /// Estado mínimo para enumerar las importaciones del linker.
+    fn probe() -> Self {
         Self {
-            wasi,
-            limiter: MemoryLimiter::new(memory_bytes, table_elements, GuestStats::new(fuel)),
+            wasi: WasiCtxBuilder::new().build_p1(),
+            limiter: MemoryLimiter::new(0, 0, GuestStats::new(0)),
+            disk: DiskBudget::unlimited(),
         }
     }
 }
@@ -138,15 +144,22 @@ impl GuestState {
 impl Inner {
     /// Compila y verifica la forma: solo importaciones ofrecidas y `_start` exportado.
     fn compile(&self, bytes: &[u8]) -> Result<Module, EngineError> {
-        let module = Module::new(&self.engine, bytes).map_err(|error| {
-            EngineError::Rejected(ModuleRejected(format!("binario WebAssembly inválido: {error}")))
-        })?;
-        for import in module.imports() {
-            let key = (import.module().to_owned(), import.name().to_owned());
-            if !self.supported_imports.contains(&key) {
-                return Err(EngineError::UnsupportedImport(format!("{}::{}", key.0, key.1)));
-            }
+        let rejected = |what: &str, error: &dyn fmt::Display| {
+            EngineError::Rejected(ModuleRejected(format!("{what}: {error}")))
+        };
+        let analysis =
+            instrument::analyze(bytes).map_err(|e| rejected("binario WebAssembly inválido", &e))?;
+        if let Some((module, name)) = analysis
+            .imports
+            .iter()
+            .find(|key| !self.supported_imports.contains(*key))
+        {
+            return Err(EngineError::UnsupportedImport(format!("{module}::{name}")));
         }
+        let instrumented = instrument::rewrite(bytes, &analysis)
+            .map_err(|e| rejected("no se pudo instrumentar el módulo", &e))?;
+        let module = Module::new(&self.engine, &instrumented)
+            .map_err(|e| rejected("binario WebAssembly inválido", &e))?;
         match module.get_export(ENTRYPOINT) {
             Some(ExternType::Func(_)) => Ok(module),
             _ => Err(EngineError::Rejected(ModuleRejected(format!(
@@ -159,10 +172,11 @@ impl Inner {
         let limits = job.authorization.limits();
         ensure_deliverable(job.authorization.grant())?;
         let module = self.compile(&job.module)?;
+        let fs = self.prepare_fs(&job).await?;
 
         let stdout = CappedPipe::new(limits.output_bytes);
         let stderr = CappedPipe::new(limits.output_bytes);
-        let wasi = wasi_context(&job, &stdout, &stderr);
+        let wasi = wasi_context(&job, &fs, &stdout, &stderr)?;
         let stats = GuestStats::new(limits.fuel);
         let guest_state = GuestState {
             wasi,
@@ -170,6 +184,12 @@ impl Inner {
                 limits.memory_bytes,
                 self.settings.max_table_elements,
                 stats.clone(),
+            ),
+            disk: DiskBudget::new(
+                fs.writable_dirs(),
+                fs.baseline_bytes(),
+                limits.disk_bytes,
+                self.settings.volumes.max_entries,
             ),
         };
 
@@ -201,24 +221,76 @@ impl Inner {
             }
             termination
         };
-        // Respaldo para esperas dentro del host (p. ej. `poll_oneoff`), donde las épocas no actúan.
-        let termination = match tokio::time::timeout_at(deadline.into(), guest).await {
-            Ok(result) => result?,
-            Err(_elapsed) => Termination::LimitExceeded {
-                kind: LimitKind::WallTime,
-            },
+        let disk = watch_disk(
+            fs.writable_dirs(),
+            fs.baseline_bytes(),
+            limits.disk_bytes,
+            self.settings.volumes.clone(),
+        );
+        // Lo primero que ocurra. Soltar el futuro del invitado lo cancela en su siguiente cesión.
+        let termination = tokio::select! {
+            result = guest => result?,
+            // Respaldo para esperas dentro del host (p. ej. `poll_oneoff`), donde las épocas no actúan.
+            () = tokio::time::sleep_until(deadline.into()) => Termination::LimitExceeded { kind: LimitKind::WallTime },
+            () = disk => Termination::LimitExceeded { kind: LimitKind::Disk },
         };
+        let wall_time = started.elapsed();
+        drop(store);
 
+        let (termination, artifacts) = self.finish_fs(fs, termination, job.files, limits).await?;
         Ok(ExecutionOutcome {
             termination,
             stdout: stdout.take(),
             stderr: stderr.take(),
+            artifacts,
             usage: ResourceUsage {
                 fuel_consumed: limits.fuel.saturating_sub(stats.fuel_left()),
                 peak_memory_bytes: stats.peak_memory(),
-                wall_time: started.elapsed(),
+                wall_time,
             },
         })
+    }
+
+    /// Resuelve volúmenes y crea el espacio de trabajo (IO bloqueante, fuera del runtime).
+    async fn prepare_fs(&self, job: &Job) -> Result<PreparedFs, EngineError> {
+        let settings = self.settings.volumes.clone();
+        let tenant = job.tenant.clone();
+        let grant = job.authorization.grant().clone();
+        let files = job.files.clone();
+        tokio::task::spawn_blocking(move || PreparedFs::prepare(&settings, &tenant, &grant, &files))
+            .await
+            .map_err(internal)?
+    }
+
+    /// Medición final de disco, recolección de artefactos y borrado del espacio de trabajo.
+    async fn finish_fs(
+        &self,
+        fs: PreparedFs,
+        termination: Termination,
+        inputs: FileSet,
+        limits: ResourceLimits,
+    ) -> Result<(Termination, Artifacts), EngineError> {
+        let settings = self.settings.volumes.clone();
+        tokio::task::spawn_blocking(move || {
+            // Un invitado rápido puede pasarse entre dos mediciones y terminar: también cuenta.
+            let over_quota = termination == (Termination::Exited { code: 0 })
+                && fs.has_writable()
+                && fs
+                    .usage(settings.max_entries)
+                    .is_ok_and(|usage| exceeds(usage, fs.baseline_bytes(), limits.disk_bytes, &settings));
+            let termination = if over_quota {
+                Termination::LimitExceeded {
+                    kind: LimitKind::Disk,
+                }
+            } else {
+                termination
+            };
+            let artifacts = fs.collect_artifacts(&inputs, limits.output_bytes, settings.max_entries);
+            drop(fs); // borra el espacio de trabajo
+            (termination, artifacts)
+        })
+        .await
+        .map_err(internal)
     }
 
     async fn run_guest(
@@ -251,7 +323,12 @@ impl Inner {
 
 /// Construye el contexto WASI con **solo** lo concedido. Sin red, sin archivos, sin heredar
 /// nada del proceso host.
-fn wasi_context(job: &Job, stdout: &CappedPipe, stderr: &CappedPipe) -> WasiP1Ctx {
+fn wasi_context(
+    job: &Job,
+    fs: &PreparedFs,
+    stdout: &CappedPipe,
+    stderr: &CappedPipe,
+) -> Result<WasiP1Ctx, EngineError> {
     let grant = job.authorization.grant();
     let mut builder = WasiCtxBuilder::new();
     builder
@@ -272,17 +349,38 @@ fn wasi_context(job: &Job, stdout: &CappedPipe, stderr: &CappedPipe) -> WasiP1Ct
             .insecure_random(StdRng::seed_from_u64(DETERMINISTIC_SEED.rotate_left(1)))
             .insecure_random_seed(u128::from(DETERMINISTIC_SEED));
     }
-    builder.build_p1()
+    for preopen in &fs.preopens {
+        builder
+            .preopened_dir(&preopen.host, &preopen.guest, preopen.perms)
+            .map_err(internal)?;
+    }
+    Ok(builder.build_p1())
 }
 
-/// Capacidades que este motor aún no entrega: volúmenes (iteración 3) y herramientas (iteración 6).
-fn ensure_deliverable(grant: &Grant) -> Result<(), EngineError> {
-    if let Some(mount) = grant.mounts().first() {
-        return Err(EngineError::CapabilityUnavailable(format!(
-            "volumen '{}'",
-            mount.volume
-        )));
+/// Termina solo si lo escribible crece más de `limit` bytes (o pasa de `max_entries` entradas).
+async fn watch_disk(writable: Vec<PathBuf>, baseline: u64, limit: u64, settings: VolumeSettings) {
+    if writable.is_empty() {
+        return std::future::pending().await;
     }
+    loop {
+        tokio::time::sleep(settings.disk_poll).await;
+        let dirs = writable.clone();
+        let max_entries = settings.max_entries;
+        // Un error de lectura (p. ej. un archivo borrado a mitad del recorrido) se reintenta.
+        if let Ok(Ok(usage)) = tokio::task::spawn_blocking(move || measure(&dirs, max_entries)).await
+            && exceeds(usage, baseline, limit, &settings)
+        {
+            return;
+        }
+    }
+}
+
+fn exceeds(usage: DiskUsage, baseline: u64, limit: u64, settings: &VolumeSettings) -> bool {
+    usage.entries > settings.max_entries || usage.bytes.saturating_sub(baseline) > limit
+}
+
+/// Capacidades que este motor aún no entrega: herramientas (iteración 6).
+fn ensure_deliverable(grant: &Grant) -> Result<(), EngineError> {
     if let Some(tool) = grant.tools().first() {
         return Err(EngineError::CapabilityUnavailable(format!(
             "herramienta '{tool}'"
@@ -295,6 +393,11 @@ fn ensure_deliverable(grant: &Grant) -> Result<(), EngineError> {
 fn classify(error: &wasmtime::Error, stats: &GuestStats) -> Option<Termination> {
     if let Some(exit) = error.downcast_ref::<I32Exit>() {
         return Some(Termination::Exited { code: exit.0 });
+    }
+    if error.downcast_ref::<DiskQuotaExceeded>().is_some() {
+        return Some(Termination::LimitExceeded {
+            kind: LimitKind::Disk,
+        });
     }
     if stats.memory_exceeded() {
         return Some(Termination::LimitExceeded {

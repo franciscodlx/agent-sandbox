@@ -117,6 +117,7 @@ impl RunInSandbox {
                 module,
                 args: request.args,
                 stdin: request.stdin,
+                files: request.files,
                 authorization: authorization.clone(),
             })
             .await;

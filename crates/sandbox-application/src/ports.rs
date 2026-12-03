@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use sandbox_domain::{
-    Authorization, ExecutionId, ExecutionOutcome, ModuleDigest, PolicyViolation, Principal, SandboxPolicy,
-    TenantId,
+    Authorization, ExecutionId, ExecutionOutcome, FileSet, ModuleDigest, PolicyViolation, Principal,
+    SandboxPolicy, TenantId,
 };
 use thiserror::Error;
 
@@ -63,6 +63,8 @@ pub struct Job {
     pub module: ModuleBytes,
     pub args: Vec<String>,
     pub stdin: Vec<u8>,
+    /// Archivos iniciales del espacio de trabajo (la política ya validó que hay uno).
+    pub files: FileSet,
     pub authorization: Authorization,
 }
 

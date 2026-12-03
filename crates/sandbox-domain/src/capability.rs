@@ -21,6 +21,8 @@ pub enum InvalidCapability {
     EnvValue(String),
     #[error("nombre de herramienta inválido {0:?}: [A-Za-z0-9_.-]{{1,128}}")]
     Tool(String),
+    #[error("ruta relativa inválida {path:?}: {reason}")]
+    RelativePath { path: String, reason: &'static str },
 }
 
 /// Ruta absoluta **dentro** del sandbox donde se monta un volumen (p. ej. `/workspace`).
@@ -71,6 +73,56 @@ impl GuestPath {
 }
 
 impl fmt::Display for GuestPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Ruta **relativa** de un archivo dentro del espacio de trabajo (p. ej. `src/main.py`).
+///
+/// Normalizada como [`GuestPath`]: sin `..`, `.`, segmentos vacíos, NUL ni `\`. Unida a la
+/// raíz del espacio de trabajo nunca puede salir de él.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RelativePath(String);
+
+impl RelativePath {
+    const MAX_LEN: usize = 255;
+    const MAX_DEPTH: usize = 16;
+
+    pub fn parse(raw: &str) -> Result<Self, InvalidCapability> {
+        let invalid = |reason| InvalidCapability::RelativePath {
+            path: raw.to_owned(),
+            reason,
+        };
+        if raw.is_empty() || raw.len() > Self::MAX_LEN {
+            return Err(invalid("debe tener entre 1 y 255 bytes"));
+        }
+        if raw.starts_with('/') {
+            return Err(invalid("debe ser relativa"));
+        }
+        if raw.contains('\0') || raw.contains('\\') {
+            return Err(invalid("no admite NUL ni '\\'"));
+        }
+        if raw.split('/').any(|segment| matches!(segment, "" | "." | "..")) {
+            return Err(invalid("no admite segmentos vacíos, '.' ni '..'"));
+        }
+        if raw.split('/').count() > Self::MAX_DEPTH {
+            return Err(invalid("máximo 16 niveles"));
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Segmentos de la ruta, para unirla a un directorio del host componente a componente.
+    pub fn segments(&self) -> impl Iterator<Item = &str> {
+        self.0.split('/')
+    }
+}
+
+impl fmt::Display for RelativePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
@@ -228,7 +280,11 @@ impl fmt::Display for ToolName {
 /// La salida al mundo es solo vía herramientas del gateway, auditadas allí (ADR 0003).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CapabilityRequest {
+    /// Volúmenes persistentes del tenant, mapeados por el operador.
     pub mounts: Vec<Mount>,
+    /// Espacio de trabajo efímero (lectura-escritura, vacío salvo los archivos de entrada,
+    /// borrado al terminar) montado en esta ruta.
+    pub workspace: Option<GuestPath>,
     pub env: BTreeMap<EnvName, EnvValue>,
     /// Reloj real. Sin él, el reloj del invitado es fijo (ejecución reproducible).
     pub wall_clock: bool,
@@ -241,6 +297,7 @@ pub struct CapabilityRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     mounts: Vec<Mount>,
+    workspace: Option<GuestPath>,
     env: BTreeMap<EnvName, EnvValue>,
     wall_clock: bool,
     random: bool,
@@ -251,6 +308,7 @@ impl Grant {
     pub(crate) fn from_authorized(request: &CapabilityRequest) -> Self {
         Self {
             mounts: request.mounts.clone(),
+            workspace: request.workspace.clone(),
             env: request.env.clone(),
             wall_clock: request.wall_clock,
             random: request.random,
@@ -265,6 +323,10 @@ impl Grant {
 
     pub fn mounts(&self) -> &[Mount] {
         &self.mounts
+    }
+
+    pub fn workspace(&self) -> Option<&GuestPath> {
+        self.workspace.as_ref()
     }
 
     pub fn env(&self) -> &BTreeMap<EnvName, EnvValue> {
@@ -307,6 +369,30 @@ mod tests {
             assert!(GuestPath::parse(raw).is_err(), "{raw:?} debería rechazarse");
         }
         assert!(GuestPath::parse("/workspace/input").is_ok());
+    }
+
+    #[test]
+    fn relative_path_cannot_escape_its_root() {
+        for raw in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../../x",
+            "a//b",
+            "./a",
+            "a/",
+            "a\\b",
+            "a\0b",
+        ] {
+            assert!(RelativePath::parse(raw).is_err(), "{raw:?} debería rechazarse");
+        }
+        assert!(RelativePath::parse(&["a"; 16].join("/")).is_ok());
+        assert!(
+            RelativePath::parse(&["a"; 17].join("/")).is_err(),
+            "demasiado profunda"
+        );
+        let path = RelativePath::parse("src/main.py").unwrap();
+        assert_eq!(path.segments().collect::<Vec<_>>(), ["src", "main.py"]);
     }
 
     #[test]

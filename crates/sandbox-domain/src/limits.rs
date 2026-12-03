@@ -19,21 +19,25 @@ pub enum LimitKind {
     Fuel,
     /// Tiempo real máximo; corta también bloqueos en llamadas al host.
     WallTime,
-    /// Bytes máximos capturados por flujo (stdout y stderr por separado).
+    /// Bytes máximos capturados por flujo (stdout y stderr por separado) y en artefactos.
     Output,
+    /// Bytes **nuevos** que la ejecución puede dejar en sus volúmenes escribibles y su
+    /// espacio de trabajo (crecimiento, no tamaño total).
+    Disk,
 }
 
 impl LimitKind {
-    pub const ALL: [LimitKind; 4] = [
+    pub const ALL: [LimitKind; 5] = [
         LimitKind::Memory,
         LimitKind::Fuel,
         LimitKind::WallTime,
         LimitKind::Output,
+        LimitKind::Disk,
     ];
 
     pub fn unit(self) -> &'static str {
         match self {
-            LimitKind::Memory | LimitKind::Output => "bytes",
+            LimitKind::Memory | LimitKind::Output | LimitKind::Disk => "bytes",
             LimitKind::Fuel => "unidades",
             LimitKind::WallTime => "ms",
         }
@@ -47,6 +51,7 @@ impl fmt::Display for LimitKind {
             LimitKind::Fuel => "combustible",
             LimitKind::WallTime => "tiempo real",
             LimitKind::Output => "salida",
+            LimitKind::Disk => "disco",
         })
     }
 }
@@ -58,6 +63,7 @@ pub struct ResourceLimits {
     pub fuel: u64,
     pub wall_time: Duration,
     pub output_bytes: u64,
+    pub disk_bytes: u64,
 }
 
 impl ResourceLimits {
@@ -68,6 +74,7 @@ impl ResourceLimits {
             LimitKind::Fuel => self.fuel,
             LimitKind::WallTime => millis(self.wall_time),
             LimitKind::Output => self.output_bytes,
+            LimitKind::Disk => self.disk_bytes,
         }
     }
 }
@@ -79,6 +86,7 @@ pub const ABSOLUTE_MAX: ResourceLimits = ResourceLimits {
     fuel: u64::MAX,
     wall_time: Duration::from_mins(15),
     output_bytes: 16 * 1024 * 1024,
+    disk_bytes: 4 * 1024 * 1024 * 1024,
 };
 
 /// Límites que pide el agente; lo que omite toma el valor por defecto de la política.
@@ -88,6 +96,7 @@ pub struct LimitRequest {
     pub fuel: Option<u64>,
     pub wall_time: Option<Duration>,
     pub output_bytes: Option<u64>,
+    pub disk_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -139,6 +148,7 @@ impl LimitPolicy {
             fuel: request.fuel.unwrap_or(self.defaults.fuel),
             wall_time: request.wall_time.unwrap_or(self.defaults.wall_time),
             output_bytes: request.output_bytes.unwrap_or(self.defaults.output_bytes),
+            disk_bytes: request.disk_bytes.unwrap_or(self.defaults.disk_bytes),
         };
         let violations: Vec<_> = LimitKind::ALL
             .into_iter()
@@ -182,6 +192,7 @@ mod tests {
             fuel,
             wall_time: Duration::from_millis(wall_ms),
             output_bytes: output,
+            disk_bytes: MIB,
         }
     }
 
@@ -217,6 +228,7 @@ mod tests {
             fuel: Some(0),
             wall_time: Some(Duration::from_secs(3)),
             output_bytes: None,
+            disk_bytes: None,
         };
         let violations = policy().resolve(&request).unwrap_err();
         assert_eq!(

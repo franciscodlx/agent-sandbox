@@ -36,8 +36,8 @@ espera **dentro del host**) y cómo aislar ejecuciones entre sí dentro de un mi
    antes de instanciar. Se exige exportar `_start` (módulo "comando").
 6. **Determinismo sin capacidades**: reloj virtual (época 2026-01-01T00:00:00Z que avanza
    1 µs por lectura, así los bucles de espera progresan) y `StdRng` con semilla fija.
-7. Volúmenes y herramientas aún no se entregan: si la política los concede, el motor
-   **rechaza** la ejecución (`CapabilityUnavailable`) en lugar de ejecutar sin ellos.
+7. Lo que el motor aún no sabe entregar (herramientas, iteración 6; volúmenes hasta el
+   ADR 0006) se **rechaza** (`CapabilityUnavailable`) en lugar de ejecutar sin ello.
 
 ## Consecuencias
 

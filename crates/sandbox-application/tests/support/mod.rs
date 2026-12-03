@@ -13,9 +13,9 @@ use sandbox_application::ports::{
 };
 use sandbox_application::{RunInSandbox, UploadModule};
 use sandbox_domain::{
-    CapabilityRequest, CapturedOutput, ExecutionId, ExecutionOutcome, ExecutionRequest, LimitPolicy,
-    LimitRequest, ModuleDigest, Principal, ResourceLimits, ResourceUsage, SandboxPolicy, Subject, TenantId,
-    Termination,
+    Artifacts, CapabilityRequest, CapturedOutput, ExecutionId, ExecutionOutcome, ExecutionRequest, FileSet,
+    LimitPolicy, LimitRequest, ModuleDigest, Principal, ResourceLimits, ResourceUsage, SandboxPolicy,
+    Subject, TenantId, Termination,
 };
 
 pub fn principal(tenant: &str) -> Principal {
@@ -31,6 +31,7 @@ pub fn limit_policy() -> LimitPolicy {
         fuel: 1_000_000,
         wall_time: Duration::from_secs(1),
         output_bytes: 64 << 10,
+        disk_bytes: 8 << 20,
     };
     LimitPolicy::new(
         defaults,
@@ -48,6 +49,7 @@ pub fn request(principal: Principal, module: ModuleDigest) -> ExecutionRequest {
         module,
         args: vec!["main.wasm".into()],
         stdin: b"entrada".to_vec(),
+        files: FileSet::new(),
         capabilities: CapabilityRequest::default(),
         limits: LimitRequest::default(),
     }
@@ -61,6 +63,7 @@ pub fn ok_outcome(stdout: &str) -> ExecutionOutcome {
             truncated: false,
         },
         stderr: CapturedOutput::default(),
+        artifacts: Artifacts::default(),
         usage: ResourceUsage {
             fuel_consumed: 42,
             peak_memory_bytes: 65_536,

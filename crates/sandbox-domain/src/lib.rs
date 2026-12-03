@@ -6,6 +6,7 @@
 
 pub mod capability;
 pub mod execution;
+pub mod files;
 pub mod identity;
 pub mod limits;
 pub mod module;
@@ -13,12 +14,15 @@ pub mod outcome;
 pub mod policy;
 
 pub use capability::{
-    Access, CapabilityRequest, EnvName, EnvValue, Grant, GuestPath, InvalidCapability, Mount, ToolName,
-    VolumeName,
+    Access, CapabilityRequest, EnvName, EnvValue, Grant, GuestPath, InvalidCapability, Mount, RelativePath,
+    ToolName, VolumeName,
 };
 pub use execution::{ExecutionId, ExecutionRequest};
+pub use files::FileSet;
 pub use identity::{InvalidIdentifier, Principal, Subject, TenantId};
 pub use limits::{ABSOLUTE_MAX, InvalidLimitPolicy, LimitKind, LimitPolicy, LimitRequest, ResourceLimits};
 pub use module::{InvalidDigest, ModuleDigest};
-pub use outcome::{BoundedBuffer, CapturedOutput, ExecutionOutcome, ResourceUsage, Termination, Trap};
+pub use outcome::{
+    Artifacts, BoundedBuffer, CapturedOutput, ExecutionOutcome, ResourceUsage, Termination, Trap,
+};
 pub use policy::{Authorization, InputLimits, PolicyViolation, SandboxPolicy};

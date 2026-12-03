@@ -16,6 +16,7 @@ sandbox-application = { path = "crates/sandbox-application" }
 async-trait = "0.1.92"
 bytes = "1.11.1"
 rand = { version = "0.10.1", default-features = false, features = ["std_rng"] }
+tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = "1.54.1"
 # Fijadas exactas (ADR 0002): actualizar Wasmtime es un cambio deliberado que revisa sus avisos de seguridad.
@@ -23,6 +24,9 @@ tokio = "1.54.1"
 wasmtime = { version = "=51.0.0", default-features = false, features = ["cranelift", "runtime", "std", "async", "parallel-compilation"] }
 wasmtime-wasi = { version = "=51.0.0", default-features = false, features = ["p1"] }
 wat = "1.264.0"
+# Las mismas versiones que trae Wasmtime: instrumentación de módulos (ADR 0006).
+wasm-encoder = { version = "0.264.0", default-features = false, features = ["std", "wasmparser"] }
+wasmparser = { version = "0.264.0", default-features = false, features = ["std", "validate", "features"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

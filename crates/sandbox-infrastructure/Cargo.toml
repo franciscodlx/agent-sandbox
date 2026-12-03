@@ -13,13 +13,17 @@ sandbox-application.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 rand.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+wasm-encoder.workspace = true
+wasmparser.workspace = true
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+tempfile.workspace = true
 wat.workspace = true
 
 [lints]

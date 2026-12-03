@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::capability::CapabilityRequest;
+use crate::files::FileSet;
 use crate::identity::{InvalidIdentifier, Principal};
 use crate::limits::LimitRequest;
 use crate::module::ModuleDigest;
@@ -47,6 +48,8 @@ pub struct ExecutionRequest {
     /// `argv` del invitado; por convención `args[0]` es el nombre del programa.
     pub args: Vec<String>,
     pub stdin: Vec<u8>,
+    /// Archivos con los que arranca el espacio de trabajo (exige la capacidad `workspace`).
+    pub files: FileSet,
     pub capabilities: CapabilityRequest,
     pub limits: LimitRequest,
 }
@@ -59,6 +62,7 @@ impl fmt::Debug for ExecutionRequest {
             .field("module", &self.module)
             .field("args", &self.args.len())
             .field("stdin_bytes", &self.stdin.len())
+            .field("files", &self.files)
             .field("capabilities", &self.capabilities)
             .field("limits", &self.limits)
             .finish()

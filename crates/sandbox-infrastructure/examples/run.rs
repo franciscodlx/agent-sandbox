@@ -1,80 +1,138 @@
 //! Ejecuta un módulo (`.wasm` o `.wat`) en el sandbox desde la línea de comandos.
 //!
 //! La política se arma con **exactamente** lo que pidan las banderas (deny-by-default) y pasa
-//! por `SandboxPolicy::authorize`, igual que en el servidor.
+//! por `SandboxPolicy::authorize`, igual que en el servidor. El tenant es `local`.
 //!
 //! ```text
 //! cargo run -p sandbox-infrastructure --example run -- <módulo> [opciones] [-- args del invitado]
-//!   --fuel N          combustible (por defecto 1e9)
-//!   --memory-mib N    memoria (por defecto 64)
-//!   --wall-ms N       tiempo real (por defecto 2000)
-//!   --output N        bytes de salida por flujo (por defecto 65536)
-//!   --env K=V         variable de entorno concedida (repetible)
-//!   --stdin TEXTO     entrada estándar
-//!   --clock           conceder reloj real
-//!   --random          conceder aleatoriedad real
+//!   límites      --fuel N  --memory-mib N  --wall-ms N  --output N  --disk-kib N
+//!   entrada      --stdin TEXTO  --env K=V (repetible)
+//!   capacidades  --clock  --random
+//!   archivos     --workspace /ruta            espacio de trabajo efímero en el invitado
+//!                --file RUTA_REL=ARCHIVO_LOCAL archivo de entrada (repetible, exige --workspace)
+//!                --volume NOMBRE:/ruta:ro|rw   monta un volumen (repetible)
+//!                --volume-root NOMBRE=DIR      raíz del volumen en el host (config del operador)
+//!                --artifacts DIR               guarda ahí los artefactos devueltos
 //! ```
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use sandbox_application::ports::{Job, WasmEngine};
 use sandbox_domain::{
-    ABSOLUTE_MAX, CapabilityRequest, EnvName, EnvValue, ExecutionId, ExecutionRequest, LimitKind,
-    LimitPolicy, LimitRequest, ModuleDigest, Principal, ResourceLimits, SandboxPolicy, Subject, TenantId,
-    Termination,
+    ABSOLUTE_MAX, Access, CapabilityRequest, EnvName, EnvValue, ExecutionId, ExecutionRequest, FileSet,
+    GuestPath, LimitKind, LimitPolicy, LimitRequest, ModuleDigest, Mount, Principal, RelativePath,
+    ResourceLimits, SandboxPolicy, Subject, TenantId, Termination, VolumeName,
 };
-use sandbox_infrastructure::{EngineSettings, WasmtimeEngine};
+use sandbox_infrastructure::{EngineSettings, VolumeSettings, WasmtimeEngine};
 
 struct Cli {
     path: String,
     request: ExecutionRequest,
+    volumes: VolumeSettings,
+    artifacts_dir: Option<PathBuf>,
+}
+
+fn text<E: std::fmt::Display>(error: E) -> String {
+    error.to_string()
+}
+
+fn take(argv: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    argv.next().ok_or(format!("{flag} necesita un valor"))
 }
 
 fn parse(mut argv: impl Iterator<Item = String>) -> Result<Cli, String> {
     let path = argv.next().ok_or("falta la ruta del módulo")?;
-    let mut request = ExecutionRequest {
-        principal: Principal {
-            tenant: TenantId::parse("local").map_err(|e| e.to_string())?,
-            subject: Subject::parse("cli").map_err(|e| e.to_string())?,
+    let mut cli = Cli {
+        request: ExecutionRequest {
+            principal: Principal {
+                tenant: TenantId::parse("local").map_err(text)?,
+                subject: Subject::parse("cli").map_err(text)?,
+            },
+            // El digest real lo calcula el almacén (iteración 4); aquí no se usa.
+            module: ModuleDigest::parse(&"0".repeat(64)).map_err(text)?,
+            args: vec![path.rsplit('/').next().unwrap_or(&path).to_owned()],
+            stdin: Vec::new(),
+            files: FileSet::new(),
+            capabilities: CapabilityRequest::default(),
+            limits: LimitRequest::default(),
         },
-        // El digest real lo calcula el almacén (iteración 4); aquí no se usa.
-        module: ModuleDigest::parse(&"0".repeat(64)).map_err(|e| e.to_string())?,
-        args: vec![path.rsplit('/').next().unwrap_or(&path).to_owned()],
-        stdin: Vec::new(),
-        capabilities: CapabilityRequest::default(),
-        limits: LimitRequest::default(),
+        path,
+        volumes: VolumeSettings::default(),
+        artifacts_dir: None,
     };
-    let number = |value: Option<String>, flag: &str| -> Result<u64, String> {
-        value
-            .and_then(|v| v.parse().ok())
-            .ok_or(format!("{flag} necesita un número"))
+    let request = &mut cli.request;
+    let number = |raw: String, flag: &str| {
+        raw.parse::<u64>()
+            .map_err(|_| format!("{flag} necesita un número"))
     };
     while let Some(flag) = argv.next() {
         match flag.as_str() {
-            "--fuel" => request.limits.fuel = Some(number(argv.next(), "--fuel")?),
-            "--memory-mib" => request.limits.memory_bytes = Some(number(argv.next(), "--memory-mib")? << 20),
-            "--wall-ms" => {
-                request.limits.wall_time = Some(Duration::from_millis(number(argv.next(), "--wall-ms")?));
+            "--fuel" => request.limits.fuel = Some(number(take(&mut argv, &flag)?, &flag)?),
+            "--memory-mib" => {
+                request.limits.memory_bytes = Some(number(take(&mut argv, &flag)?, &flag)? << 20);
             }
-            "--output" => request.limits.output_bytes = Some(number(argv.next(), "--output")?),
-            "--stdin" => request.stdin = argv.next().ok_or("--stdin necesita texto")?.into_bytes(),
+            "--wall-ms" => {
+                request.limits.wall_time =
+                    Some(Duration::from_millis(number(take(&mut argv, &flag)?, &flag)?));
+            }
+            "--output" => request.limits.output_bytes = Some(number(take(&mut argv, &flag)?, &flag)?),
+            "--disk-kib" => request.limits.disk_bytes = Some(number(take(&mut argv, &flag)?, &flag)? << 10),
+            "--stdin" => request.stdin = take(&mut argv, &flag)?.into_bytes(),
             "--clock" => request.capabilities.wall_clock = true,
             "--random" => request.capabilities.random = true,
             "--env" => {
-                let pair = argv.next().ok_or("--env necesita K=V")?;
-                let (key, value) = pair.split_once('=').ok_or("--env necesita K=V")?;
-                let name = EnvName::parse(key).map_err(|e| e.to_string())?;
-                let value = EnvValue::parse(&name, value).map_err(|e| e.to_string())?;
-                request.capabilities.env.insert(name, value);
+                let pair = take(&mut argv, &flag)?;
+                let (key, raw) = pair.split_once('=').ok_or("--env necesita K=V")?;
+                let name = EnvName::parse(key).map_err(text)?;
+                let env_value = EnvValue::parse(&name, raw).map_err(text)?;
+                request.capabilities.env.insert(name, env_value);
             }
+            "--workspace" => {
+                request.capabilities.workspace =
+                    Some(GuestPath::parse(&take(&mut argv, &flag)?).map_err(text)?);
+            }
+            "--file" => {
+                let pair = take(&mut argv, &flag)?;
+                let (relative, local) = pair.split_once('=').ok_or("--file necesita RUTA_REL=ARCHIVO")?;
+                let contents = std::fs::read(local).map_err(|e| format!("no pude leer {local}: {e}"))?;
+                request
+                    .files
+                    .insert(RelativePath::parse(relative).map_err(text)?, contents);
+            }
+            "--volume" => {
+                let spec = take(&mut argv, &flag)?;
+                let mut parts = spec.split(':');
+                let (Some(name), Some(guest), access) = (parts.next(), parts.next(), parts.next()) else {
+                    return Err("--volume necesita NOMBRE:/ruta[:ro|rw]".into());
+                };
+                let access = match access.unwrap_or("ro") {
+                    "ro" => Access::ReadOnly,
+                    "rw" => Access::ReadWrite,
+                    other => return Err(format!("acceso desconocido: {other}")),
+                };
+                request.capabilities.mounts.push(Mount {
+                    volume: VolumeName::parse(name).map_err(text)?,
+                    guest: GuestPath::parse(guest).map_err(text)?,
+                    access,
+                });
+            }
+            "--volume-root" => {
+                let pair = take(&mut argv, &flag)?;
+                let (name, dir) = pair.split_once('=').ok_or("--volume-root necesita NOMBRE=DIR")?;
+                cli.volumes
+                    .roots
+                    .insert(VolumeName::parse(name).map_err(text)?, PathBuf::from(dir));
+            }
+            "--artifacts" => cli.artifacts_dir = Some(PathBuf::from(take(&mut argv, &flag)?)),
             "--" => request.args.extend(argv.by_ref()),
             other => return Err(format!("opción desconocida: {other}")),
         }
     }
-    Ok(Cli { path, request })
+    Ok(cli)
 }
 
 /// Política que concede justo lo pedido: muestra el camino completo de autorización.
@@ -84,11 +142,17 @@ fn policy_for(request: &ExecutionRequest) -> Result<SandboxPolicy, String> {
         fuel: 1_000_000_000,
         wall_time: Duration::from_secs(2),
         output_bytes: 64 * 1024,
+        disk_bytes: 64 << 20,
     };
-    let limits = LimitPolicy::new(defaults, ABSOLUTE_MAX).map_err(|e| e.to_string())?;
-    let mut policy = SandboxPolicy::deny_all(limits);
+    let mut policy = SandboxPolicy::deny_all(LimitPolicy::new(defaults, ABSOLUTE_MAX).map_err(text)?);
     for name in request.capabilities.env.keys() {
         policy = policy.allow_env(name.clone());
+    }
+    for mount in &request.capabilities.mounts {
+        policy = policy.allow_volume(mount.volume.clone(), mount.access);
+    }
+    if request.capabilities.workspace.is_some() {
+        policy = policy.allow_workspace();
     }
     if request.capabilities.wall_clock {
         policy = policy.allow_wall_clock();
@@ -105,47 +169,74 @@ async fn run(cli: Cli) -> Result<Termination, String> {
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("wat"));
     let module: Arc<[u8]> = if is_text {
-        Arc::from(wat::parse_bytes(&bytes).map_err(|e| e.to_string())?.into_owned())
+        Arc::from(wat::parse_bytes(&bytes).map_err(text)?.into_owned())
     } else {
         Arc::from(bytes)
     };
 
-    let engine = WasmtimeEngine::new(EngineSettings::default()).map_err(|e| e.to_string())?;
-    engine.validate(&module).map_err(|e| e.to_string())?;
+    let engine = WasmtimeEngine::new(EngineSettings {
+        volumes: cli.volumes,
+        ..EngineSettings::default()
+    })
+    .map_err(text)?;
+    engine.validate(&module).map_err(text)?;
 
     let authorization = policy_for(&cli.request)?
         .authorize(&cli.request)
         .map_err(|violations| {
             violations
                 .iter()
-                .map(|v| format!("  - {v}"))
+                .map(|v| {
+                    format!(
+                        "
+  - {v}"
+                    )
+                })
                 .collect::<Vec<_>>()
-                .join("\n")
+                .concat()
         })?;
     let limits = authorization.limits();
     eprintln!(
-        "▶ límites: memoria {} MiB · combustible {} · tiempo {:?} · salida {} B",
+        "▶ límites: memoria {} MiB · combustible {} · tiempo {:?} · salida {} B · disco {} KiB",
         limits.memory_bytes >> 20,
         limits.fuel,
         limits.wall_time,
-        limits.output_bytes
+        limits.output_bytes,
+        limits.disk_bytes >> 10
     );
 
+    let request = cli.request;
     let job = Job {
-        execution_id: ExecutionId::parse("cli").map_err(|e| e.to_string())?,
-        tenant: cli.request.principal.tenant.clone(),
-        digest: cli.request.module.clone(),
+        execution_id: ExecutionId::parse("cli").map_err(text)?,
+        tenant: request.principal.tenant,
+        digest: request.module,
         module,
-        args: cli.request.args.clone(),
-        stdin: cli.request.stdin.clone(),
+        args: request.args,
+        stdin: request.stdin,
+        files: request.files,
         authorization,
     };
-    let outcome = engine.execute(job).await.map_err(|e| e.to_string())?;
+    let outcome = engine.execute(job).await.map_err(text)?;
 
     print!("{}", outcome.stdout.lossy());
     eprint!("{}", outcome.stderr.lossy());
     if outcome.stdout.truncated || outcome.stderr.truncated {
         eprintln!("… (salida truncada)");
+    }
+    for (path, contents) in outcome.artifacts.files.iter() {
+        eprintln!("📄 artefacto {path} ({} bytes)", contents.len());
+        if let Some(dir) = &cli.artifacts_dir {
+            let target = path
+                .segments()
+                .fold(dir.clone(), |acc, segment| acc.join(segment));
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(text)?;
+            }
+            std::fs::write(&target, contents).map_err(text)?;
+        }
+    }
+    if outcome.artifacts.truncated {
+        eprintln!("… (artefactos omitidos por el límite de salida)");
     }
     // Al cortar por tiempo real el combustible es solo una cota inferior (ADR 0005).
     let lower_bound = if outcome.termination

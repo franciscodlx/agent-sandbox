@@ -46,6 +46,14 @@ pub enum PolicyViolation {
     InvalidArg { index: usize, max: usize },
     #[error("stdin de {bytes} bytes supera el máximo de {max}")]
     StdinTooLarge { bytes: usize, max: usize },
+    #[error("el espacio de trabajo efímero no está permitido")]
+    WorkspaceNotAllowed,
+    #[error("se enviaron archivos de entrada sin pedir espacio de trabajo")]
+    FilesWithoutWorkspace,
+    #[error("demasiados archivos de entrada: {count} (máximo {max})")]
+    TooManyFiles { count: usize, max: usize },
+    #[error("los archivos de entrada suman {bytes} bytes; el máximo es {max}")]
+    FilesTooLarge { bytes: usize, max: usize },
 }
 
 /// Tamaños máximos de la entrada de una ejecución.
@@ -54,6 +62,9 @@ pub struct InputLimits {
     pub max_args: usize,
     pub max_arg_bytes: usize,
     pub max_stdin_bytes: usize,
+    pub max_files: usize,
+    /// Suma máxima de los archivos de entrada.
+    pub max_files_bytes: usize,
 }
 
 impl Default for InputLimits {
@@ -62,6 +73,8 @@ impl Default for InputLimits {
             max_args: 64,
             max_arg_bytes: 4096,
             max_stdin_bytes: 1024 * 1024,
+            max_files: 64,
+            max_files_bytes: 8 * 1024 * 1024,
         }
     }
 }
@@ -89,6 +102,7 @@ pub struct SandboxPolicy {
     limits: LimitPolicy,
     input: InputLimits,
     volumes: BTreeMap<VolumeName, Access>,
+    workspace: bool,
     env: BTreeSet<EnvName>,
     wall_clock: bool,
     random: bool,
@@ -102,6 +116,7 @@ impl SandboxPolicy {
             limits,
             input: InputLimits::default(),
             volumes: BTreeMap::new(),
+            workspace: false,
             env: BTreeSet::new(),
             wall_clock: false,
             random: false,
@@ -119,6 +134,13 @@ impl SandboxPolicy {
     #[must_use]
     pub fn allow_volume(mut self, volume: VolumeName, max: Access) -> Self {
         self.volumes.insert(volume, max);
+        self
+    }
+
+    /// Permite un espacio de trabajo efímero (siempre lectura-escritura, borrado al terminar).
+    #[must_use]
+    pub fn allow_workspace(mut self) -> Self {
+        self.workspace = true;
         self
     }
 
@@ -197,6 +219,21 @@ impl SandboxPolicy {
                 max: max.max_stdin_bytes,
             });
         }
+        if !request.files.is_empty() && request.capabilities.workspace.is_none() {
+            violations.push(PolicyViolation::FilesWithoutWorkspace);
+        }
+        if request.files.len() > max.max_files {
+            violations.push(PolicyViolation::TooManyFiles {
+                count: request.files.len(),
+                max: max.max_files,
+            });
+        }
+        if request.files.total_bytes() > max.max_files_bytes {
+            violations.push(PolicyViolation::FilesTooLarge {
+                bytes: request.files.total_bytes(),
+                max: max.max_files_bytes,
+            });
+        }
     }
 
     fn check_capabilities(&self, request: &ExecutionRequest, violations: &mut Vec<PolicyViolation>) {
@@ -217,12 +254,21 @@ impl SandboxPolicy {
                 Some(_) => {}
             }
         }
-        for (i, first) in caps.mounts.iter().enumerate() {
-            for second in &caps.mounts[i + 1..] {
-                if first.guest.overlaps(&second.guest) {
+        if caps.workspace.is_some() && !self.workspace {
+            violations.push(PolicyViolation::WorkspaceNotAllowed);
+        }
+        // El espacio de trabajo es un montaje más a efectos de solapamiento.
+        let guests: Vec<&GuestPath> = caps
+            .workspace
+            .iter()
+            .chain(caps.mounts.iter().map(|mount| &mount.guest))
+            .collect();
+        for (i, first) in guests.iter().enumerate() {
+            for second in &guests[i + 1..] {
+                if first.overlaps(second) {
                     violations.push(PolicyViolation::OverlappingMounts {
-                        first: first.guest.clone(),
-                        second: second.guest.clone(),
+                        first: (*first).clone(),
+                        second: (*second).clone(),
                     });
                 }
             }
@@ -254,7 +300,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::capability::RelativePath;
     use crate::capability::{CapabilityRequest, EnvValue, Mount};
+    use crate::files::FileSet;
     use crate::identity::{Principal, Subject, TenantId};
     use crate::limits::LimitRequest;
     use crate::module::ModuleDigest;
@@ -265,6 +313,7 @@ mod tests {
             fuel: 1_000_000,
             wall_time: Duration::from_secs(1),
             output_bytes: 64 << 10,
+            disk_bytes: 8 << 20,
         };
         let ceiling = ResourceLimits {
             memory_bytes: 64 << 20,
@@ -274,6 +323,10 @@ mod tests {
     }
 
     fn request(capabilities: CapabilityRequest) -> ExecutionRequest {
+        request_with_files(capabilities, FileSet::new())
+    }
+
+    fn request_with_files(capabilities: CapabilityRequest, files: FileSet) -> ExecutionRequest {
         ExecutionRequest {
             principal: Principal {
                 tenant: TenantId::parse("acme").unwrap(),
@@ -282,6 +335,7 @@ mod tests {
             module: ModuleDigest::parse(&"a".repeat(64)).unwrap(),
             args: vec!["main".into()],
             stdin: Vec::new(),
+            files,
             capabilities,
             limits: LimitRequest::default(),
         }
@@ -313,6 +367,7 @@ mod tests {
         let env = EnvName::parse("LANG").unwrap();
         let caps = CapabilityRequest {
             mounts: vec![mount("scratch", "/tmp", Access::ReadWrite)],
+            workspace: Some(GuestPath::parse("/work").unwrap()),
             env: [(env.clone(), EnvValue::parse(&env, "C").unwrap())].into(),
             wall_clock: true,
             random: true,
@@ -321,7 +376,7 @@ mod tests {
         let violations = SandboxPolicy::deny_all(limits())
             .authorize(&request(caps))
             .unwrap_err();
-        assert_eq!(violations.len(), 5, "{violations:#?}");
+        assert_eq!(violations.len(), 6, "{violations:#?}");
     }
 
     #[test]
@@ -394,6 +449,7 @@ mod tests {
             max_args: 2,
             max_arg_bytes: 4,
             max_stdin_bytes: 3,
+            ..InputLimits::default()
         });
         let mut req = request(CapabilityRequest::default());
         req.args = vec!["a".into(), "largo!".into(), "c\0".into()];
@@ -422,6 +478,103 @@ mod tests {
             violations[0].to_string().contains("1073741824 bytes"),
             "{}",
             violations[0]
+        );
+    }
+
+    fn files(entries: &[(&str, usize)]) -> FileSet {
+        entries
+            .iter()
+            .map(|(path, size)| (RelativePath::parse(path).unwrap(), vec![b'x'; *size]))
+            .collect()
+    }
+
+    fn guest(raw: &str) -> GuestPath {
+        GuestPath::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn workspace_is_denied_by_default() {
+        let caps = CapabilityRequest {
+            workspace: Some(guest("/work")),
+            ..CapabilityRequest::default()
+        };
+        assert_eq!(
+            SandboxPolicy::deny_all(limits())
+                .authorize(&request(caps))
+                .unwrap_err(),
+            vec![PolicyViolation::WorkspaceNotAllowed]
+        );
+    }
+
+    #[test]
+    fn workspace_with_input_files_is_granted_when_allowed() {
+        let caps = CapabilityRequest {
+            workspace: Some(guest("/work")),
+            ..CapabilityRequest::default()
+        };
+        let auth = SandboxPolicy::deny_all(limits())
+            .allow_workspace()
+            .authorize(&request_with_files(caps, files(&[("main.py", 10)])))
+            .unwrap();
+        assert_eq!(auth.grant().workspace(), Some(&guest("/work")));
+    }
+
+    #[test]
+    fn input_files_need_a_workspace_and_are_bounded() {
+        let policy = SandboxPolicy::deny_all(limits())
+            .allow_workspace()
+            .with_input_limits(InputLimits {
+                max_files: 1,
+                max_files_bytes: 8,
+                ..InputLimits::default()
+            });
+        let violations = policy
+            .authorize(&request_with_files(
+                CapabilityRequest::default(),
+                files(&[("a", 5), ("b", 5)]),
+            ))
+            .unwrap_err();
+        assert_eq!(
+            violations,
+            vec![
+                PolicyViolation::FilesWithoutWorkspace,
+                PolicyViolation::TooManyFiles { count: 2, max: 1 },
+                PolicyViolation::FilesTooLarge { bytes: 10, max: 8 },
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_cannot_overlap_a_volume() {
+        let policy = SandboxPolicy::deny_all(limits())
+            .allow_workspace()
+            .allow_volume(volume("datasets"), Access::ReadOnly);
+        let caps = CapabilityRequest {
+            workspace: Some(guest("/data/out")),
+            mounts: vec![mount("datasets", "/data", Access::ReadOnly)],
+            ..CapabilityRequest::default()
+        };
+        let violations = policy.authorize(&request(caps)).unwrap_err();
+        assert!(
+            matches!(violations.as_slice(), [PolicyViolation::OverlappingMounts { .. }]),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn disk_limit_is_bounded_by_the_ceiling_like_any_other() {
+        let mut req = request(CapabilityRequest::default());
+        req.limits.disk_bytes = Some(1 << 30);
+        let violations = SandboxPolicy::deny_all(limits()).authorize(&req).unwrap_err();
+        assert!(
+            matches!(
+                violations.as_slice(),
+                [PolicyViolation::LimitAboveCeiling {
+                    kind: LimitKind::Disk,
+                    ..
+                }]
+            ),
+            "{violations:?}"
         );
     }
 }

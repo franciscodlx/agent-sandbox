@@ -21,7 +21,8 @@ global, solo descriptores de directorios preabiertos que el host decidió entreg
 
    | Capacidad | Sin concederla | Concedida |
    |---|---|---|
-   | Volumen (`ro`/`rw`) | El invitado no ve ningún archivo | Directorio preabierto en una ruta de invitado; la ruta del host la decide el operador (el agente solo nombra el volumen). Montajes solapados se rechazan. |
+   | Volumen (`ro`/`rw`) | El invitado no ve ningún archivo | Directorio del tenant preabierto en una ruta de invitado; la ruta del host la decide el operador (el agente solo nombra el volumen). Montajes solapados se rechazan (ADR 0006). |
+   | Espacio de trabajo | Sin directorio escribible; no se aceptan archivos de entrada | Directorio efímero `rw` con los archivos de entrada; lo nuevo vuelve como artefactos y se borra al terminar (ADR 0006). |
    | Variables de entorno | Entorno vacío | Solo los nombres permitidos; valores fuera de logs (`Debug` los oculta). |
    | Reloj real | Reloj fijo | Reloj del host. |
    | Aleatoriedad real | Generador determinista con semilla fija | Fuente segura del host. |
