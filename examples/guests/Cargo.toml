@@ -1,0 +1,13 @@
+# Programas invitados de ejemplo: código "generado por un agente" que el sandbox ejecuta.
+# Fuera del workspace a propósito: se compilan solo para wasm32-wasip1.
+[package]
+name = "sandbox-guests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+strip = true

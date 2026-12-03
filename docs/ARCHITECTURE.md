@@ -26,10 +26,31 @@ crates/
 │   ├── policy.rs           SandboxPolicy::authorize → Authorization | Vec<PolicyViolation>
 │   ├── execution.rs        ExecutionRequest, ExecutionId
 │   └── outcome.rs          Termination, Trap, BoundedBuffer, ResourceUsage
-└── sandbox-application/    casos de uso + puertos
-    ├── ports.rs            WasmEngine, ModuleRepository, PolicyRepository, ExecutionJournal, IdGenerator
-    ├── upload_module.rs    tamaño → validación del binario → almacén → auditoría
-    └── run_in_sandbox.rs   política → módulo → Started → motor → Finished
+├── sandbox-application/    casos de uso + puertos
+│   ├── ports.rs            WasmEngine, ModuleRepository, PolicyRepository, ExecutionJournal, IdGenerator
+│   ├── upload_module.rs    tamaño → validación del binario → almacén → auditoría
+│   └── run_in_sandbox.rs   política → módulo → Started → motor → Finished
+└── sandbox-infrastructure/ adaptadores
+    └── wasm/               WasmtimeEngine (implementa WasmEngine, ADR 0005)
+        ├── engine.rs       compilar + lista blanca de importaciones, Store por ejecución, clasificación de traps
+        ├── limiter.rs      ResourceLimiter: memoria (interrumpe), tablas, una instancia
+        ├── output.rs       stdout/stderr acotados que nunca fallan (BoundedBuffer)
+        ├── clock.rs        reloj virtual determinista
+        └── ticker.rs       hilo de épocas (base del límite de tiempo real)
+```
+
+## Una ejecución dentro del motor
+
+```
+WasmtimeEngine::execute(Job)
+  1. capacidades no entregables aún (volúmenes, herramientas) → CapabilityUnavailable
+  2. compilar · importaciones ⊆ WASI p1 · exporta _start      → Rejected / UnsupportedImport
+  3. WasiCtx: args, stdin, stdout/stderr acotados, solo env concedido,
+     reloj virtual y azar con semilla salvo capacidad; sin preopens ni red
+  4. Store nuevo: limitador de memoria, combustible, deadline = ahora + wall_time
+  5. instantiate_async + _start.call_async   ← callback de épocas: cede cada tick, Interrupt al deadline
+                                              ← timeout_at(deadline): corta esperas en el host
+  6. clasificar: I32Exit → Exited · memoria → Memory · OutOfFuel → Fuel · Interrupt/timeout → WallTime · trap → Trapped
 ```
 
 ## Flujo de una ejecución
@@ -63,3 +84,4 @@ RunInSandbox::run(request)
 - [ADR 0002](adr/0002-webassembly-con-wasmtime-como-frontera.md) — WebAssembly + Wasmtime como frontera de aislamiento.
 - [ADR 0003](adr/0003-capacidades-explicitas-deny-by-default.md) — Capacidades explícitas, deny-by-default, sin red.
 - [ADR 0004](adr/0004-limites-de-recursos.md) — Memoria, combustible, épocas y salida.
+- [ADR 0005](adr/0005-motor-wasmtime-wasi-p1-async.md) — WASI preview 1, ejecución async, un `Store` por ejecución.

@@ -11,10 +11,18 @@ publish = false
 
 [workspace.dependencies]
 sandbox-domain = { path = "crates/sandbox-domain" }
+sandbox-application = { path = "crates/sandbox-application" }
 
 async-trait = "0.1.92"
+bytes = "1.11.1"
+rand = { version = "0.10.1", default-features = false, features = ["std_rng"] }
 thiserror = "2.0.21"
 tokio = "1.54.1"
+# Fijadas exactas (ADR 0002): actualizar Wasmtime es un cambio deliberado que revisa sus avisos de seguridad.
+# Sin `wat`, gc, threads ni depuración: menos superficie; solo se aceptan binarios Wasm.
+wasmtime = { version = "=51.0.0", default-features = false, features = ["cranelift", "runtime", "std", "async", "parallel-compilation"] }
+wasmtime-wasi = { version = "=51.0.0", default-features = false, features = ["p1"] }
+wat = "1.264.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -31,6 +39,8 @@ must_use_candidate = "allow"
 unwrap_used = "deny"
 dbg_macro = "deny"
 todo = "deny"
+# Los timestamps de época se leen mejor en segundos.
+duration_suboptimal_units = "allow"
 
 [profile.release]
 lto = "thin"

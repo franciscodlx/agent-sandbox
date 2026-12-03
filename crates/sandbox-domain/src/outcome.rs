@@ -116,6 +116,8 @@ impl BoundedBuffer {
 /// Consumo medido de la ejecución.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ResourceUsage {
+    /// Exacto y reproducible, salvo si la ejecución se cortó por tiempo real: entonces es
+    /// una cota inferior (el motor puede no haber sincronizado el contador; ADR 0005).
     pub fuel_consumed: u64,
     pub peak_memory_bytes: u64,
     pub wall_time: Duration,

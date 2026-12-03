@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 if command -v cargo >/dev/null 2>&1 && [[ "${FORCE_DOCKER:-0}" != "1" ]]; then
   exec cargo "$@"
 fi
-IMAGE=agent-sandbox-dev:1.100
+IMAGE=agent-sandbox-dev:1.100-wasi
 docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build -q -t "$IMAGE" -f docker/dev.Dockerfile docker >/dev/null
 exec docker run --rm ${DOCKER_TTY:-} \
   -v "$PWD":/work \

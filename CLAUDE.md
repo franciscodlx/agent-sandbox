@@ -9,6 +9,7 @@ límites de CPU/memoria y conexión al MCP Gateway (`../mcp-gateway`). Docs: `RE
 
 - Sin Rust en el host: `scripts/cargo.sh <args>` (cargo en Docker, imagen `docker/dev.Dockerfile`). Con Rust local usa cargo directo.
 - Verde antes de terminar: `scripts/check.sh` (fmt --check + clippy `-D warnings` + tests).
+- Invitados de ejemplo (Rust → `wasm32-wasip1`, fuera del workspace): `scripts/build-guests.sh`; recorrido del motor: `scripts/demo-engine.sh`; un módulo suelto: `scripts/cargo.sh run -q -p sandbox-infrastructure --example run -- <.wasm|.wat> [--fuel N --memory-mib N --wall-ms N --env K=V --clock --random --stdin T] [-- args]`.
 - Puertos reservados: 7700 (API MCP del sandbox, iteraciones futuras).
 
 ## Reglas
@@ -23,6 +24,8 @@ límites de CPU/memoria y conexión al MCP Gateway (`../mcp-gateway`). Docs: `RE
 - Sin auditoría de inicio no hay ejecución (`JournalEntry::Started` antes del motor).
 - Valores de env, args, stdin y salidas no van a logs ni trazas (`Debug` manual).
 - Un puerto nuevo o cambio de puerto: actualizar los dobles de `crates/sandbox-application/tests/support`.
+- Motor (ADR 0005): un `Store` por ejecución; nada de `inherit_*` en `WasiCtxBuilder`; sin capacidad = reloj virtual y azar con semilla. Una capacidad concedida que el motor no sabe entregar es `CapabilityUnavailable`, nunca se ignora.
+- Tests del motor con módulos WAT en `crates/sandbox-infrastructure/tests` (el crate `wat` solo es dev-dependency: producción acepta solo binarios).
 - Versión de Wasmtime fijada exacta; actualizarla es un cambio propio que revisa sus avisos de seguridad.
 - Cada decisión de arquitectura nueva: ADR en `docs/adr/` (plantilla `0000-plantilla.md`) y enlace en `docs/ARCHITECTURE.md`.
 - Prosa y comentarios en español; identificadores en inglés.

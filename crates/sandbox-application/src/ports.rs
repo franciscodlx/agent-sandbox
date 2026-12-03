@@ -46,6 +46,10 @@ pub enum EngineError {
     /// El módulo pide importaciones que el sandbox no ofrece (p. ej. sockets).
     #[error("importación no disponible en el sandbox: {0}")]
     UnsupportedImport(String),
+    /// La política concedió una capacidad que este motor todavía no sabe entregar.
+    /// Se rechaza en lugar de ejecutar sin ella (el invitado esperaría tenerla).
+    #[error("capacidad no disponible en este motor: {0}")]
+    CapabilityUnavailable(String),
     #[error("fallo interno del motor: {0}")]
     Internal(String),
 }

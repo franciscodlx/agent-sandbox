@@ -1,0 +1,26 @@
+[package]
+name = "sandbox-infrastructure"
+description = "Adaptadores del sandbox: motor Wasmtime/WASI y, en iteraciones siguientes, almacenamiento y gateway."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sandbox-domain.workspace = true
+sandbox-application.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+wat.workspace = true
+
+[lints]
+workspace = true
